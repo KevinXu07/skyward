@@ -128,7 +128,12 @@ enum Cmd {
     /// the phone's init names as the phone starts is named first where it
     /// has no name yet.
     #[cfg(target_os = "android")]
-    Keys,
+    Keys {
+        /// Recovery runtime settings; uses /skyward/device.toml where
+        /// present, otherwise reports the installed system's settings.
+        #[arg(long)]
+        config: Option<String>,
+    },
     /// List the display connectors, their modes, CRTCs and planes.
     #[cfg(target_os = "android")]
     Kms {
@@ -148,6 +153,13 @@ enum Cmd {
         /// Play the ticks of the screen going off instead of the click.
         #[arg(long)]
         ticks: bool,
+    },
+    /// Bring up WLAN and scan, without joining a network. Diagnostic use
+    /// only while the UI's WLAN is off.
+    #[cfg(target_os = "android")]
+    Wlan {
+        #[arg(long, default_value = "/skyward/device.toml")]
+        config: String,
     },
     /// Save what the panel shows, as raw RGBA files cap-000.rgba onwards.
     #[cfg(target_os = "android")]
@@ -289,17 +301,21 @@ fn main() -> Result<()> {
         Cmd::Services { config } => {
             let slot = booted_slot()?;
             let props = skyward_info::installed_props(slot)?;
-            let services: Vec<Started> = DeviceConfig::load(&config)?.services.into_iter().filter(|s| s.runs_on(&props)).map(Started::from).collect();
+            let cfg = DeviceConfig::load(&config)?;
+            let services: Vec<Started> = cfg.services.into_iter().filter(|s| s.runs_on(&props)).map(Started::from).collect();
             let libraries = secure::libraries()?;
             services::start(&services, libraries.as_deref())?;
-            keys::start(&keys::found(slot, libraries.as_deref())?.steps?)?;
+            keys::start(&keys::found(slot, libraries.as_deref(), &cfg.key_services)?.steps?)?;
             loop {
                 std::thread::park();
             }
         }
         #[cfg(target_os = "android")]
-        Cmd::Keys => {
-            for line in keys::describe(&keys::found(booted_slot()?, secure::libraries()?.as_deref())?.steps?) {
+        Cmd::Keys { config } => {
+            let config = config.or_else(|| Path::new("/skyward/device.toml").is_file().then(|| "/skyward/device.toml".to_string()));
+            let cfg = config.map(DeviceConfig::load).transpose()?;
+            let overrides = cfg.as_ref().map(|cfg| cfg.key_services.as_slice()).unwrap_or_default();
+            for line in keys::describe(&keys::found(booted_slot()?, secure::libraries()?.as_deref(), overrides)?.steps?) {
                 println!("{line}");
             }
             Ok(())
@@ -313,6 +329,13 @@ fn main() -> Result<()> {
         Cmd::Haptic { config, position, ticks } => {
             let haptics = DeviceConfig::load(&config)?.haptics.context("the configuration describes no vibration motor")?;
             haptics::probe(&haptics, position, ticks)
+        }
+        #[cfg(target_os = "android")]
+        Cmd::Wlan { config } => {
+            let cfg = DeviceConfig::load(&config)?;
+            let wlan = cfg.wlan.context("the device has no WLAN configuration")?;
+            let modules = cfg.modules.sources.iter().map(|s| skyward_modules::source_dir(s)).collect::<Result<Vec<_>>>()?;
+            wlan::probe(wlan, modules, secure::libraries()?)
         }
         #[cfg(target_os = "android")]
         Cmd::Capture { out, count, interval, card } => {
@@ -443,7 +466,7 @@ fn main() -> Result<()> {
             // keys are read from the partitions again, as it read them;
             // where they do not show, it started none.
             let mut programs = cfg.services.clone();
-            match booted_slot().and_then(|slot| keys::found(slot, secure::libraries()?.as_deref())?.steps) {
+            match booted_slot().and_then(|slot| keys::found(slot, secure::libraries()?.as_deref(), &cfg.key_services)?.steps) {
                 Ok(steps) => programs.extend(keys::programs(&steps)),
                 Err(e) => eprintln!("the programs of the phone's keys are not known: {e:#}"),
             }
@@ -537,6 +560,11 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     std::fs::write(FIRMWARE_FALLBACK, "1").with_context(|| format!("write 1 to {FIRMWARE_FALLBACK}"))?;
     if let Some(firmware) = &cfg.firmware {
         mount_firmware(&firmware.partition)?;
+        for processor in &firmware.processors {
+            if let Err(e) = start_processor(processor) {
+                skyward_sys::kmsg(&format!("remote processor {processor} not started: {e:#}"))?;
+            }
+        }
     }
     for name in &cfg.partitions.mounted {
         let at = skyward_block::fstab::mount(name)?;
@@ -648,13 +676,33 @@ const LOGD_READY: std::time::Duration = std::time::Duration::from_secs(5);
 /// started keeps the copy it has open.
 #[cfg(target_os = "android")]
 fn start_logd(logd: &skyward_config::Logd) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let libraries = if logd.program.is_some() { "/skyward/logd/lib64" } else { RECOVERY_LIBRARIES };
+    std::fs::create_dir_all(libraries).context("make logd's library directory")?;
+    if logd.program.is_some() {
+        for directory in ["/skyward/logd", libraries] {
+            std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o755)).context("open logd's directory to its account")?;
+        }
+    }
     for library in &logd.libraries {
         let from = Path::new(library);
-        let to = Path::new(RECOVERY_LIBRARIES).join(from.file_name().expect("the configuration names each library's file"));
+        let to = Path::new(libraries).join(from.file_name().expect("the configuration names each library's file"));
         let mut part = to.clone().into_os_string();
         part.push(".part");
         std::fs::copy(from, &part).with_context(|| format!("copy {library} to {}", Path::new(&part).display()))?;
         std::fs::rename(&part, &to).with_context(|| format!("put {} in place", to.display()))?;
+    }
+    if let Some(tags) = &logd.event_tags {
+        let part = "/system/etc/event-log-tags.part";
+        std::fs::copy(tags, part).with_context(|| format!("copy {tags}"))?;
+        std::fs::rename(part, "/system/etc/event-log-tags").context("put event log tags in place")?;
+    }
+    if let Some(program) = &logd.program {
+        let to = "/skyward/logd/logd";
+        let part = "/skyward/logd/logd.part";
+        std::fs::copy(program, part).with_context(|| format!("copy {program} to {part}"))?;
+        std::fs::set_permissions(part, std::fs::Permissions::from_mode(0o755)).context("make logd executable")?;
+        std::fs::rename(part, to).context("put logd in place")?;
     }
     skyward_sys::set_prop("ctl.start", "logd")?;
     skyward_sys::wait_prop("logd.ready", "true", LOGD_READY)?;
@@ -707,6 +755,31 @@ fn mount_firmware(partition: &str) -> Result<()> {
     std::fs::create_dir_all(shown).with_context(|| format!("make {}", shown.display()))?;
     skyward_block::mount::bind(&at, shown)?;
     skyward_sys::kmsg(&format!("{partition} is mounted on {}, shown at {}", at.display(), shown.display()))
+}
+
+/// Retry only the processors the device asks for. In particular, bringing
+/// up charging must not also start the modem or reset an already running
+/// DSP. The firmware is reachable through ueventd before this is called.
+#[cfg(target_os = "android")]
+fn start_processor(name: &str) -> Result<()> {
+    for entry in std::fs::read_dir("/sys/class/remoteproc").context("list remote processors")? {
+        let at = entry?.path();
+        if std::fs::read_to_string(at.join("name"))?.trim() != name {
+            continue;
+        }
+        let state = std::fs::read_to_string(at.join("state"))?;
+        match state.trim() {
+            "running" => return Ok(()),
+            "offline" => {
+                std::fs::write(at.join("state"), "start").with_context(|| format!("start {name}"))?;
+                let state = std::fs::read_to_string(at.join("state"))?;
+                anyhow::ensure!(state.trim() == "running", "{name} is {}", state.trim());
+                return skyward_sys::kmsg(&format!("remote processor {name} started after mounting firmware"));
+            }
+            state => anyhow::bail!("{name} is {state}; it is not safe to restart it"),
+        }
+    }
+    anyhow::bail!("no remote processor is named {name}")
 }
 
 /// What the phone's own secure services read to tell the secure world which
@@ -847,7 +920,7 @@ fn prepare(cfg: &DeviceConfig, slot: skyward_vab::Slot) -> Result<Vec<skyward_co
             for m in &mounts.partitions {
                 skyward_sys::kmsg(&format!("mounted {} on {} ({})", m.partition, m.mount_point.display(), m.filesystem))?;
             }
-            let found = secure::libraries().and_then(|libraries| keys::found(slot, libraries.as_deref()));
+            let found = secure::libraries().and_then(|libraries| keys::found(slot, libraries.as_deref(), &cfg.key_services));
             let steps = found.as_ref().ok().and_then(|found| found.steps.as_deref().ok());
             let programs = steps.map(keys::programs).unwrap_or_default();
             // Without them the screen still shows and the keys still work,

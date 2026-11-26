@@ -143,7 +143,7 @@ fn main() -> Result<()> {
         eprintln!("axis {tag}: {min}..{max} (default {def})");
     }
 
-    let cfg = DeviceConfig::load(root.join("devices/nezha.toml"))?;
+    let cfg = DeviceConfig::load(root.join("devices/rmx5010.toml"))?;
     let (w, h) = (cfg.display.width, cfg.display.height);
     let ppd = cfg.display.density as f32 / 160.0;
     let light = Theme::light(w, h, ppd);
@@ -1107,6 +1107,7 @@ fn main() -> Result<()> {
     for (name, screen, dark, act) in moments {
         let mut app = opened(screen, w, h, ppd);
         app.set_screen_corners(cfg.display.corner_radius as f32);
+        app.set_screen_corner_mask(cfg.display.mask_corners);
         app.state.dark = dark;
         app.frame(&fonts, &info);
         app.tick(0);
@@ -1456,6 +1457,7 @@ fn newest() -> Release {
         name: "nezha-ota_full-OS4.0.6.0.XPACNXM-user-17.0-3f2a9c81d4.zip".into(),
         urls: vec!["https://ultimateota.d.miui.com/OS4.0.6.0.XPACNXM/nezha-ota_full-OS4.0.6.0.XPACNXM-user-17.0-3f2a9c81d4.zip".into()],
         md5: "3f2a9c81d4e05b7a6c1e9d2f8b7a6c5d".into(),
+        sha256: None,
         size: "7.1G".into(),
         length: Some(7_572_375_802),
     }
@@ -1530,31 +1532,31 @@ fn whole_page(app: &mut App, f: &Fonts, info: &DeviceInfo) -> Canvas {
     c
 }
 
-/// Xiaomi 17 Ultra by Leica as `skyward info` read it on 2026-10-18 (the
-/// config supplies the SoC name, panel and screen size).
+/// The phone as `skyward info` reads it (the config supplies the model, SoC
+/// name, panel and screen size).
 fn nezha(cfg: &DeviceConfig) -> DeviceInfo {
     DeviceInfo {
-        model: "Xiaomi 17 Ultra by Leica".into(),
+        model: cfg.device.model.clone(),
         codename: cfg.device.codename.clone(),
         soc: cfg.device.soc.clone(),
-        cpu: Cpu { cores: 8, max_khz: Some(4_608_000) },
-        ram_kib: 15_472_464,
+        cpu: Cpu { cores: 8, max_khz: Some(4_470_000) },
+        ram_kib: 16_523_264,
         panel: Some((cfg.display.width, cfg.display.height)),
         screen: cfg.display.diagonal,
-        os_version: Some("OS4.0.4.0.XPACNXM".into()),
-        android: Some("17".into()),
+        os_version: Some("16.0.7.201".into()),
+        android: Some("16".into()),
         locale: Some("zh-CN".into()),
         security_patch: Some(PatchLevel { year: 2026, month: 10, day: 1 }),
-        kernel: "6.12.69-android16-6-g43b5ab7e247d-abogki561813157-4k".into(),
+        kernel: "6.6.118-android15-8-g93e223c276e7-abogki500782043-4k".into(),
         storage: Storage { total: 1_039_535_157_248, free: Some(620_652_802_048) },
         battery: Some(Battery {
-            level: 95,
+            level: 55,
             charge: Charge::Charging,
             temp: Some(350),
             health: Some("Good".into()),
-            cycles: Some(300),
-            design: Some(6_800_000),
-            full: Some(6_543_000),
+            cycles: Some(15),
+            design: Some(6_500_000),
+            full: Some(6_350_000),
             voltage: Some(4_442_000),
             // The recovery has no fast charging handshake with the charger.
             quick: false,

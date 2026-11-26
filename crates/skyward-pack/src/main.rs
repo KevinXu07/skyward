@@ -68,6 +68,19 @@ enum Cmd {
         /// The monospaced typeface's licence, which goes with it.
         #[arg(long)]
         mono_license: PathBuf,
+        /// The device's vendor_boot image, whose ramdisk holds the modules
+        /// the recovery mode of a phone that gives its recovery partition
+        /// no kernel loads at boot: those its recovery load list names, with
+        /// their dependencies and the modules.dep that names them, are
+        /// copied into the ramdisk this builds.
+        #[arg(long)]
+        vendor_boot: Option<PathBuf>,
+        /// The names of the modules the phone's own partitions hold, one to
+        /// a line, left to those partitions as vendor_boot's are copied:
+        /// only what no partition holds is copied, which keeps the image
+        /// within the partition it fills.
+        #[arg(long)]
+        vendor_boot_exclude: Option<PathBuf>,
         #[arg(long)]
         out: PathBuf,
     },
@@ -125,7 +138,7 @@ fn main() -> Result<()> {
             img.kernel = BootImage::read(&kernel)?.kernel;
             write(&out, &img, &img.to_bytes()?)
         }
-        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, out } => {
+        Cmd::Recovery { stock, binary, system_init, config, font, mono, mono_license, vendor_boot, vendor_boot_exclude, out } => {
             let size = partition_size(&stock)?;
             let mut img = BootImage::read(&stock)?;
             let mut rd = Ramdisk::decode(&img.ramdisk)?;
@@ -135,7 +148,20 @@ fn main() -> Result<()> {
                 anyhow::bail!("{} holds {}, which is not a stock recovery", stock.display(), e.name);
             }
             let read = |p: &PathBuf| std::fs::read(p).with_context(|| format!("read {}", p.display()));
-            skyward_config::DeviceConfig::load(&config)?;
+            let cfg = skyward_config::DeviceConfig::load(&config)?;
+            // A phone maker's recovery ramdisk may run a phoenix daemon of
+            // its own, which arms a reset of the whole phone that only its
+            // own recovery feeds, and a third-party one never does: pointed
+            // at a no-op, so the phone runs for as long as its user wants.
+            const INIT_RC: &str = "system/etc/init/hw/init.rc";
+            const PHOENIX: (&str, &str) =
+                ("service phoenix_recovery /system/bin/phoenix_recovery", "service phoenix_recovery /system/bin/true");
+            if let Some(init) = rd.find(INIT_RC) {
+                let text = String::from_utf8_lossy(&init.data).into_owned();
+                if text.contains(PHOENIX.0) {
+                    rd.replace(INIT_RC, text.replace(PHOENIX.0, PHOENIX.1).into_bytes())?;
+                }
+            }
             rd.replace(paths::RECOVERY, read(&binary)?)?;
             // Install scripts look for the commands a stock recovery lacks
             // among its programs, and its unzip there too, a link to ziptool
@@ -154,7 +180,19 @@ fn main() -> Result<()> {
             if rd.find(paths::TASK_PROFILES).is_none() {
                 rd.add(paths::TASK_PROFILES, 0o644, TASK_PROFILES.to_vec())?;
             }
+            if rd.find(paths::RECOVERY_TASK_PROFILES).is_none() {
+                rd.add(paths::RECOVERY_TASK_PROFILES, 0o644, TASK_PROFILES.to_vec())?;
+            }
+            if rd.find(paths::CGROUPS).is_none() {
+                rd.add(paths::CGROUPS, 0o644, include_bytes!("cgroups.json").to_vec())?;
+            }
+            if cfg.logd.as_ref().is_some_and(|logd| logd.program.is_some()) {
+                rd.add(paths::LOGD_RC, 0o644, include_bytes!("logd.rc").to_vec())?;
+            }
             rd.add(paths::MTP_RC, 0o644, MTP_RC.to_vec())?;
+            if let Some(vendor_boot) = &vendor_boot {
+                inject_vendor_boot_modules(&mut rd, vendor_boot, vendor_boot_exclude.as_deref())?;
+            }
             // On an unlocked device adbd keeps root when ro.secure is 0 and
             // lets any computer in without authorization when ro.adb.secure is
             // 0; init lets a later line of a property file override an earlier
@@ -298,6 +336,86 @@ fn list(image: &Path) -> Result<()> {
         println!("{:06o} {:>5}:{:<5} {:>10}  {}", e.mode, e.uid, e.gid, e.data.len(), e.name);
     }
     println!("{} entries", rd.entries.len());
+    Ok(())
+}
+
+/// The ramdisk of a vendor_boot image: its v4 header holds the page size
+/// and the size of the ramdisk, which follows the header and is compressed
+/// as a boot ramdisk is.
+fn vendor_boot_ramdisk(path: &Path) -> Result<Ramdisk> {
+    let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    ensure!(bytes.starts_with(b"VNDRBOOT"), "{} is not a vendor_boot image", path.display());
+    ensure!(bytes.len() >= 28, "{} has a truncated vendor_boot header", path.display());
+    let u32_at = |off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap()) as usize;
+    ensure!(u32_at(8) == 4, "{} is not a vendor_boot v4 image", path.display());
+    let (page, size) = (u32_at(12), u32_at(24));
+    ensure!(page >= 28 && page.is_power_of_two(), "{} has an invalid vendor_boot page size", path.display());
+    let end = page.checked_add(size).context("vendor_boot ramdisk size overflow")?;
+    let ramdisk = bytes.get(page..end).context("vendor_boot ramdisk extends beyond the image")?;
+    Ramdisk::decode(ramdisk)
+}
+
+/// Copy the modules a phone's recovery mode loads at boot from its
+/// vendor_boot image's ramdisk into the ramdisk being built: the closure,
+/// over the vendor_boot's own modules.dep, of the modules its recovery load
+/// list names, with that modules.dep beside them, all under lib/modules
+/// where the phone's own recovery would have them from its vendor_boot.
+fn inject_vendor_boot_modules(rd: &mut Ramdisk, vendor_boot: &Path, exclude: Option<&Path>) -> Result<()> {
+    let modules = vendor_boot_ramdisk(vendor_boot)?;
+    let dep = modules.find("lib/modules/modules.dep");
+    let dep_text = dep.map(|e| String::from_utf8_lossy(&e.data).into_owned());
+    let dep_text = dep_text.with_context(|| format!("{} names no modules.dep", vendor_boot.display()))?;
+    let mut deps: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for line in dep_text.lines() {
+        let Some((lhs, rhs)) = line.split_once(':') else { continue };
+        let name = std::path::Path::new(lhs.trim()).file_name().unwrap().to_string_lossy().into_owned();
+        let ds = rhs.split_whitespace()
+            .map(|d| std::path::Path::new(d).file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        deps.insert(name, ds);
+    }
+    let load_text = modules
+        .find("lib/modules/modules.load.recovery")
+        .map(|e| String::from_utf8_lossy(&e.data).into_owned())
+        .with_context(|| format!("{} names no recovery load list", vendor_boot.display()))?;
+    let mut closure: std::collections::BTreeSet<String> = Default::default();
+    let mut queue: Vec<String> = load_text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(str::to_string)
+        .collect();
+    while let Some(m) = queue.pop() {
+        if !closure.insert(m.clone()) {
+            continue;
+        }
+        queue.extend(deps.get(&m).cloned().unwrap_or_default());
+    }
+    let excluded = match exclude {
+        Some(path) => std::fs::read_to_string(path)
+            .with_context(|| format!("read {}", path.display()))?
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(str::to_string)
+            .collect::<std::collections::BTreeSet<_>>(),
+        None => Default::default(),
+    };
+    let mut copied = 0;
+    for name in &closure {
+        if excluded.contains(name) {
+            continue;
+        }
+        let path = format!("lib/modules/{name}");
+        let Some(entry) = modules.find(&path) else {
+            anyhow::bail!("{} holds no {path}", vendor_boot.display());
+        };
+        rd.add(&path, 0o644, entry.data.clone())?;
+        copied += 1;
+    }
+    let dep = dep.with_context(|| "the modules.dep just read")?;
+    rd.add("lib/modules/modules.dep", 0o644, dep.data.clone())?;
+    println!("copied {copied} modules out of the vendor_boot, with their modules.dep, {} left to the phone's partitions", closure.len() - copied);
     Ok(())
 }
 

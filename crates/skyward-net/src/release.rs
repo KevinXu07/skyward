@@ -106,11 +106,22 @@ pub struct Release {
     pub urls: Vec<String>,
     /// The package's MD5, in hex.
     pub md5: String,
+    /// Port maintainers' manifests use SHA-256; MIUI still supplies MD5.
+    pub sha256: Option<String>,
     /// How big the server says it is, such as 7.1G, in units of 1024.
     pub size: String,
     /// How many bytes it is, as where it is downloaded from says; none
     /// until that is asked.
     pub length: Option<u64>,
+}
+
+impl Release {
+    pub fn checksum(&self) -> crate::download::Sum {
+        match &self.sha256 {
+            Some(sum) => crate::download::Sum::Sha256(sum.clone()),
+            None => crate::download::Sum::Md5(self.md5.clone()),
+        }
+    }
 }
 
 /// Why the server gave no answer.
@@ -170,7 +181,55 @@ pub fn release(answer: &str) -> Result<Option<Release>> {
     if urls.is_empty() {
         bail!("the update server says of no place to download {name}");
     }
-    Ok(Some(Release { version: rom.version, name, urls, md5: rom.md5.to_lowercase(), size: rom.filesize, length: None }))
+    Ok(Some(Release { version: rom.version, name, urls, md5: rom.md5.to_lowercase(), sha256: None, size: rom.filesize, length: None }))
+}
+
+#[derive(Deserialize)]
+struct Manifest {
+    schema: u32,
+    device: String,
+    release: Option<ManifestRelease>,
+}
+
+#[derive(Deserialize)]
+struct ManifestRelease {
+    version: String,
+    name: String,
+    urls: Vec<String>,
+    sha256: String,
+    bytes: u64,
+}
+
+/// A full port ROM from its maintainer. Identity is matched against the
+/// configured hardware codename, never the Xiaomi donor's properties.
+pub fn manifest(answer: &str, installed: &Installed) -> Result<Option<Release>> {
+    let m: Manifest = serde_json::from_str(answer).context("read the port's update manifest")?;
+    ensure!(m.schema == 1, "unsupported update manifest schema {}", m.schema);
+    ensure!(m.device == installed.device, "the manifest is for {}, this phone is {}", m.device, installed.device);
+    let Some(r) = m.release else { return Ok(None) };
+    ensure!(!r.version.trim().is_empty(), "the manifest has no ROM version");
+    ensure!(
+        r.name.ends_with(".zip") && !r.name.contains(['/', '\\', ':', '\0'])
+            && !r.name.chars().any(char::is_control),
+        "the manifest has an invalid package name"
+    );
+    ensure!(!r.urls.is_empty() && r.urls.iter().all(|u| u.starts_with("https://")), "all package URLs must use HTTPS");
+    ensure!(r.bytes > 0, "the manifest has an empty package");
+    ensure!(r.sha256.len() == 64 && r.sha256.bytes().all(|b| b.is_ascii_hexdigit()), "the manifest has an invalid SHA-256");
+    if r.version == installed.version {
+        return Ok(None);
+    }
+    Ok(Some(Release {
+        version: r.version, name: r.name, urls: r.urls, md5: String::new(),
+        sha256: Some(r.sha256.to_lowercase()), size: format!("{} B", r.bytes), length: Some(r.bytes),
+    }))
+}
+
+pub fn ask_manifest(agent: &ureq::Agent, server: &str, installed: &Installed) -> Result<Option<Release>> {
+    let mut response = agent.get(server).header("Accept", "application/json").call().with_context(|| format!("ask {server}"))?;
+    ensure!(response.status().is_success(), "{server} answered {}", response.status());
+    let body = response.body_mut().read_to_string().with_context(|| format!("read {server}"))?;
+    manifest(&body, installed)
 }
 
 /// How many bytes the package at `url` is, as its server says.
@@ -267,5 +326,38 @@ mod tests {
         assert_eq!(e.to_string(), "the update server answered 2001 (device not found)");
         let nowhere = r#"{"LatestRom":{"version":"V","filename":"a.zip","md5":"m","filesize":"1G"},"MirrorList":[]}"#;
         assert!(release(nowhere).is_err(), "a package with no place to download it from");
+    }
+
+    #[test]
+    fn a_port_manifest_matches_hardware_and_requires_a_full_digest() {
+        let installed = Installed { device: "rmx5010".into(), ..thirteen_ultra() };
+        let answer = serde_json::json!({
+            "schema": 1, "device": "rmx5010",
+            "release": {
+                "version": "OS4-port-r2", "name": "rmx5010-port-r2.zip",
+                "urls": ["https://updates.example/rmx5010-port-r2.zip"],
+                "sha256": "A".repeat(64), "bytes": 123456
+            }
+        });
+        let r = manifest(&answer.to_string(), &installed).unwrap().unwrap();
+        assert_eq!(r.checksum(), crate::download::Sum::Sha256("a".repeat(64)));
+        assert_eq!(r.length, Some(123456));
+        assert!(manifest(&answer.to_string(), &thirteen_ultra()).is_err());
+        let same = Installed { version: "OS4-port-r2".into(), ..installed.clone() };
+        assert_eq!(manifest(&answer.to_string(), &same).unwrap(), None);
+        for (key, value) in [
+            ("name", serde_json::json!("../recovery.zip")),
+            ("name", serde_json::json!("..\\recovery.zip")),
+            ("urls", serde_json::json!(["http://updates.example/rom.zip"])),
+            ("urls", serde_json::json!([])),
+            ("sha256", serde_json::json!("a".repeat(63))),
+            ("sha256", serde_json::json!("g".repeat(64))),
+            ("bytes", serde_json::json!(0)),
+        ] {
+            let mut bad = answer.clone();
+            bad["release"][key] = value;
+            assert!(manifest(&bad.to_string(), &installed).is_err(), "{key}");
+        }
+        assert_eq!(manifest(r#"{"schema":1,"device":"rmx5010","release":null}"#, &installed).unwrap(), None);
     }
 }

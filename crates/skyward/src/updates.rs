@@ -5,6 +5,7 @@
 //! far they have come.
 
 use anyhow::{Context, Result};
+use skyward_config::{Update, UpdateProtocol};
 use skyward_install::upgrade;
 use skyward_net::download::{self, Damaged, Failure, NoRoom, Progress, Refused, Sum};
 use skyward_net::github::{self, Build, Newest};
@@ -34,14 +35,14 @@ pub enum Task {
     /// Ask `server` for the newest system for `installed`. Where that
     /// fails, `probe`, the page that tells whether the network joined
     /// reaches the internet, says whether the network is why.
-    Check { server: String, probe: String, installed: Installed },
+    Check { source: Update, probe: String, installed: Installed },
     /// Download `release`'s full package to `path`; `server` is asked again
     /// for where it is when the addresses it gave have run out.
-    Download { server: String, installed: Installed, release: Release, path: PathBuf },
+    Download { source: Update, installed: Installed, release: Release, path: PathBuf },
     /// Ask GitHub for Skyward's newest release and its zip for the phone
     /// `codename` names; where that fails, `probe` says whether the network
     /// is why.
-    CheckSkyward { probe: String, codename: String },
+    CheckSkyward { probe: String, codename: String, latest: String },
     /// Download `build` to `path`, check that its image is Skyward for the
     /// phone `codename` names, and write the image into the recovery
     /// partitions of the slot that starts next and of any other slot that
@@ -98,10 +99,10 @@ impl Worker {
                 // The package's exact length is asked of where it is
                 // downloaded from: the server gives it rounded, in units
                 // of 1024. Without it the rounded one shows.
-                Task::Check { server, probe, installed } => {
+                Task::Check { source, probe, installed } => {
                     let a = http::agent(servers.clone());
                     *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
-                    let mut answer = release::ask(&a, &server, &installed).map_err(|e| unanswered(&e, &server, &probe, &servers));
+                    let mut answer = ask(&a, &source, &installed).map_err(|e| unanswered(&e, &source.server, &probe, &servers));
                     if let Ok(Some(r)) = &mut answer {
                         match release::length(&a, &r.urls[0]) {
                             Ok(length) => r.length = Some(length),
@@ -115,15 +116,15 @@ impl Worker {
                 // A signed address runs out a day after the server gave
                 // it: once one is turned down, the server is asked again
                 // for where the package is.
-                Task::Download { server, installed, release, path } => {
+                Task::Download { source, installed, release, path } => {
                     let mut asked_again = false;
                     let mut refused = |a: &ureq::Agent| {
                         if asked_again {
                             return Again::Retry;
                         }
                         asked_again = true;
-                        match release::ask(a, &server, &installed) {
-                            Ok(Some(fresh)) if fresh.md5 == release.md5 => Again::From(fresh.urls),
+                        match ask(a, &source, &installed) {
+                            Ok(Some(fresh)) if fresh.checksum() == release.checksum() && fresh.name == release.name => Again::From(fresh.urls),
                             Ok(_) => Again::End(End::Failed(Failure::Changed)),
                             Err(again) => {
                                 let _ = skyward_sys::kmsg(&format!("asking where {} is: {again:#}", release.name));
@@ -131,14 +132,14 @@ impl Worker {
                             }
                         }
                     };
-                    let sum = Sum::Md5(release.md5.clone());
+                    let sum = release.checksum();
                     let end = fetch(&servers, release.urls.clone(), &sum, &release.name, &path, &stopping, &using, &tell, &mut refused);
                     tell(Event::Ended(end));
                 }
-                Task::CheckSkyward { probe, codename } => {
+                Task::CheckSkyward { probe, codename, latest } => {
                     let a = http::agent(servers.clone());
                     *using.lock().expect("the agent is not held by a thread that panicked") = Some(a.clone());
-                    let answer = github::ask(&a, &codename, skyward_info::VERSION).map_err(|e| unanswered(&e, github::LATEST, &probe, &servers));
+                    let answer = github::ask_at(&a, &latest, &codename, skyward_info::VERSION).map_err(|e| unanswered(&e, &latest, &probe, &servers));
                     tell(Event::SkywardChecked(answer));
                 }
                 // GitHub's API hands the zip out at a short-lived address
@@ -206,6 +207,13 @@ impl Worker {
         if let Some(a) = self.agent.lock().expect("the agent is not held by a thread that panicked").take() {
             a.shutdown();
         }
+    }
+}
+
+fn ask(agent: &ureq::Agent, source: &Update, installed: &Installed) -> Result<Option<Release>> {
+    match source.protocol {
+        UpdateProtocol::Miui => release::ask(agent, &source.server, installed),
+        UpdateProtocol::Manifest => release::ask_manifest(agent, &source.server, installed),
     }
 }
 

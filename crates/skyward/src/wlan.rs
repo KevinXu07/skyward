@@ -38,10 +38,6 @@ const HOME: &str = "/skyward/run/supplicant";
 /// make its socket.
 const WIFI: u32 = 1010;
 
-/// How long the driver may take to make its interface, the chip's firmware
-/// loading meanwhile.
-const INTERFACE_WAIT: Duration = Duration::from_secs(20);
-
 /// How long the supplicant may take to open its control socket.
 const SOCKET_WAIT: Duration = Duration::from_secs(10);
 
@@ -140,6 +136,38 @@ impl Drop for Worker {
     fn drop(&mut self) {
         self.inbox.tell(Inbox::End);
     }
+}
+
+/// Exercise the same driver, supplicant and scanning path as the UI,
+/// without using saved credentials or joining any network.
+pub fn probe(cfg: Config, modules: Vec<PathBuf>, libraries: Option<PathBuf>) -> Result<()> {
+    let until = Instant::now() + Duration::from_secs(cfg.interface_timeout_secs) + SOCKET_WAIT + Duration::from_secs(10);
+    let worker = Worker::start(cfg, modules, libraries, Arc::new(std::sync::Mutex::new(Vec::new())))?;
+    worker.send(Command::On);
+    let mut on = None;
+    let mut count = 0;
+    while Instant::now() < until {
+        if let (Some(state), _) = worker.told() {
+            match state.power {
+                Power::Failed(why) => bail!("WLAN failed: {why}"),
+                Power::On => {
+                    if on.is_none() {
+                        println!("WLAN interface and supplicant are ready");
+                        on = Some(Instant::now());
+                        worker.send(Command::Scan);
+                    }
+                    count = state.networks.len();
+                }
+                _ => {}
+            }
+        }
+        if on.is_some_and(|at: Instant| at.elapsed() >= Duration::from_secs(8)) {
+            println!("scan completed: {count} networks visible; no network joined");
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+    bail!("WLAN did not become ready before the diagnostic timeout")
 }
 
 /// The supplicant running, and the address the network gave.
@@ -634,9 +662,10 @@ fn bring_up(cfg: &Config, modules: &[PathBuf]) -> Result<()> {
         for w in &cfg.writes {
             fs::write(&w.path, &w.value).with_context(|| format!("write {} to {}", w.value, w.path))?;
         }
-        let until = Instant::now() + INTERFACE_WAIT;
+        let wait = Duration::from_secs(cfg.interface_timeout_secs);
+        let until = Instant::now() + wait;
         while !net.exists() {
-            ensure!(Instant::now() < until, "the driver made no {} in {} seconds", cfg.interface, INTERFACE_WAIT.as_secs());
+            ensure!(Instant::now() < until, "the driver made no {} in {} seconds", cfg.interface, wait.as_secs());
             thread::sleep(Duration::from_millis(100));
         }
     }
@@ -677,6 +706,9 @@ fn start_supplicant(cfg: &Config, libraries: Option<&Path>) -> Result<Child> {
     let socket = sockets.join(&cfg.interface);
     // One an earlier run left would answer nothing.
     if socket.exists() {
+        if Control::open(&socket).and_then(|c| c.ask("PING")).is_ok_and(|answer| answer.trim() == "PONG") {
+            bail!("wpa_supplicant is already running; turn WLAN off in the UI before this diagnostic");
+        }
         fs::remove_file(&socket).with_context(|| format!("take away {}", socket.display()))?;
     }
     let mut path: Vec<String> = cfg.libraries.clone();

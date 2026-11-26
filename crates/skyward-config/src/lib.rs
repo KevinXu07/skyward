@@ -32,8 +32,12 @@ pub mod ramdisk {
     pub const PROP_DEFAULT: &str = "prop.default";
     /// The scheduling profiles libprocessgroup reads.
     pub const TASK_PROFILES: &str = "system/etc/task_profiles.json";
+    /// Recovery variants of libprocessgroup use /etc directly.
+    pub const RECOVERY_TASK_PROFILES: &str = "etc/task_profiles.json";
+    pub const CGROUPS: &str = "etc/cgroups.json";
     /// The init rules that set up file transfer's USB function.
     pub const MTP_RC: &str = "system/etc/init/skyward-mtp.rc";
+    pub const LOGD_RC: &str = "system/etc/init/skyward-logd.rc";
 
     /// Whether the running root is Skyward's recovery ramdisk.
     pub fn in_recovery() -> bool {
@@ -58,6 +62,11 @@ pub struct DeviceConfig {
     pub firmware: Option<FirmwarePartition>,
     #[serde(default, rename = "service")]
     pub services: Vec<Service>,
+    /// Recovery-specific runtime settings for automatically discovered key
+    /// services. Their programs, sockets and interfaces still come from
+    /// the installed system.
+    #[serde(default, rename = "key_service")]
+    pub key_services: Vec<ServiceOverride>,
     /// The vibration motor's click, on phones that have one.
     #[serde(default)]
     pub haptics: Option<Haptics>,
@@ -81,6 +90,9 @@ pub struct DeviceConfig {
     /// whose server the recovery knows.
     #[serde(default)]
     pub update: Option<Update>,
+    /// The repository publishing this build's device images.
+    #[serde(default)]
+    pub self_update: SelfUpdate,
     /// The stock build the recovery is made on.
     #[serde(default)]
     pub stock: Option<Stock>,
@@ -116,6 +128,10 @@ pub struct Wlan {
     pub firmware: Vec<Firmware>,
     /// The network interface the driver makes.
     pub interface: String,
+    /// First boot can spend time waiting for the modem's optional MAC
+    /// service before falling back to the chip's own address.
+    #[serde(default = "default_interface_timeout")]
+    pub interface_timeout_secs: u64,
     /// The phone's own wpa_supplicant.
     pub supplicant: String,
     /// Directories for its LD_LIBRARY_PATH, searched in order and before
@@ -147,6 +163,11 @@ pub struct Write {
 pub struct FirmwarePartition {
     /// The partition's name, without the slot it is of.
     pub partition: String,
+    /// Remote processors to start after the firmware is mounted, by their
+    /// sysfs `name`. First-stage init may have loaded their driver before
+    /// the images were available. Processors already running are left up.
+    #[serde(default)]
+    pub processors: Vec<String>,
 }
 
 /// A file a driver asks the firmware loader for, and where it is.
@@ -169,6 +190,30 @@ pub struct Firmware {
 pub struct Update {
     /// Where the questions are sent.
     pub server: String,
+    #[serde(default)]
+    pub protocol: UpdateProtocol,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateProtocol {
+    #[default]
+    Miui,
+    Manifest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct SelfUpdate {
+    pub enabled: bool,
+    /// owner/repository on GitHub; its releases use Skyward's zip names.
+    pub repository: String,
+}
+
+impl Default for SelfUpdate {
+    fn default() -> Self {
+        Self { enabled: true, repository: "kirklin/skyward".into() }
+    }
 }
 
 /// What a backup takes in and leaves out beyond what every Android phone
@@ -214,6 +259,11 @@ pub struct Haptics {
     /// The file the driver says the motor's resonant frequency in, in
     /// tenths of a hertz whatever its label.
     pub resonance: String,
+    /// A period in microseconds to read when the measured frequency is
+    /// still zero. Qualcomm's driver exposes its device-tree period even
+    /// before its first closed-loop measurement.
+    #[serde(default)]
+    pub period: Option<String>,
     pub strength: Strength,
 }
 
@@ -230,6 +280,13 @@ pub struct Strength {
 /// logcat, needs from the installed system before it can start.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct Logd {
+    /// An executable to copy into the recovery when its ramdisk omits
+    /// logd. With none, use the executable already in the ramdisk.
+    #[serde(default)]
+    pub program: Option<String>,
+    /// Event tag definitions matching the installed system's log records.
+    #[serde(default)]
+    pub event_tags: Option<String>,
     /// Libraries of the installed system it loads that the recovery's own
     /// library folder lacks, put there before it is started.
     pub libraries: Vec<String>,
@@ -263,6 +320,10 @@ pub struct Device {
     pub brand: String,
     #[serde(default)]
     pub model: String,
+    /// Prefer the installed system's market name. A port may identify
+    /// itself as its donor; those devices use their configured model.
+    #[serde(default = "default_true")]
+    pub model_from_system: bool,
     #[serde(default = "default_true")]
     pub ab: bool,
     /// SoC marketing name shown on the About page.
@@ -288,6 +349,10 @@ pub struct Display {
     /// sliding over another rounds its leading corners to it.
     #[serde(default)]
     pub corner_radius: u32,
+    /// Black out pixels outside the display's rounded corners where the
+    /// recovery has no system compositor to provide that mask.
+    #[serde(default)]
+    pub mask_corners: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -352,6 +417,13 @@ pub struct Service {
     /// something to wait for holds up the ones after it.
     #[serde(default)]
     pub ready_property: Option<String>,
+    /// The exact value that makes the property ready. With none, any
+    /// nonempty value is accepted, as older device configurations expect.
+    #[serde(default)]
+    pub ready_property_value: Option<String>,
+    /// How long the program may take to become ready, in seconds.
+    #[serde(default)]
+    pub ready_timeout_secs: Option<u64>,
     /// A service the program registers with the phone's service directory
     /// once it is ready.
     #[serde(default)]
@@ -385,6 +457,50 @@ pub struct Service {
     /// names it: it keeps these alone, through its change of user.
     #[serde(default)]
     pub capabilities: Vec<String>,
+}
+
+/// What a recovery must do differently from the installed system when
+/// starting one of its key services. Options left out keep the values
+/// read from the phone's own init scripts.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ServiceOverride {
+    pub path: String,
+    #[serde(default)]
+    pub user: Option<String>,
+    #[serde(default)]
+    pub groups: Option<Vec<String>>,
+    #[serde(default)]
+    pub capabilities: Option<Vec<String>>,
+    #[serde(default)]
+    pub libraries: Option<Vec<String>>,
+    #[serde(default)]
+    pub ready_timeout_secs: Option<u64>,
+}
+
+impl ServiceOverride {
+    /// Apply only to the named program. Nothing about what it registers,
+    /// what it waits for, its arguments or its sockets is replaced.
+    pub fn apply(&self, service: &mut Service) -> bool {
+        if self.path != service.path {
+            return false;
+        }
+        if let Some(user) = &self.user {
+            service.user = Some(user.clone());
+        }
+        if let Some(groups) = &self.groups {
+            service.groups = groups.clone();
+        }
+        if let Some(capabilities) = &self.capabilities {
+            service.capabilities = capabilities.clone();
+        }
+        if let Some(libraries) = &self.libraries {
+            service.libraries = libraries.clone();
+        }
+        if let Some(timeout) = self.ready_timeout_secs {
+            service.ready_timeout_secs = Some(timeout);
+        }
+        true
+    }
 }
 
 /// The kernel's capabilities, by the names init's capabilities lines give
@@ -447,6 +563,20 @@ pub struct Property {
 }
 
 impl Service {
+    /// Whether the observed value is the readiness signal this program
+    /// promises. A false boolean must not satisfy a wait for true.
+    pub fn property_ready(&self, value: Option<&str>) -> bool {
+        self.ready_property.is_some()
+            && value.is_some_and(|value| match &self.ready_property_value {
+                Some(expected) => value == expected,
+                None => !value.is_empty(),
+            })
+    }
+
+    pub fn ready_timeout(&self) -> std::time::Duration {
+        std::time::Duration::from_secs(self.ready_timeout_secs.unwrap_or(20))
+    }
+
     /// Whether the program, or a directory it loads libraries from, is
     /// under `dir`: without what is mounted there it cannot start again.
     pub fn uses(&self, dir: &Path) -> bool {
@@ -472,6 +602,10 @@ fn default_module_sources() -> Vec<String> {
     vec!["vendor_boot".into(), "vendor_dlkm".into(), "vendor".into()]
 }
 
+fn default_interface_timeout() -> u64 {
+    20
+}
+
 /// The phone a device configuration is for, read on its own: the
 /// configuration a newer build of Skyward carries may hold what this build
 /// does not read.
@@ -488,6 +622,14 @@ pub fn codename(text: &str) -> Result<String> {
     Ok(named.device.codename)
 }
 
+/// These are paths on Android, even when a Windows host builds the image.
+/// Host Path::is_absolute would reject every valid Android absolute path.
+fn android_file(path: &str) -> bool {
+    path.starts_with('/') && path.split('/').skip(1).all(|p| {
+        !p.is_empty() && p != "." && p != ".." && !p.contains(['\\', '\0'])
+    })
+}
+
 impl DeviceConfig {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let p = path.as_ref();
@@ -499,10 +641,8 @@ impl DeviceConfig {
     pub fn parse(text: &str) -> Result<Self> {
         let cfg: DeviceConfig = toml::from_str(text).context("parse device config")?;
         for log in &cfg.wipe.logs {
-            let path = Path::new(log);
-            let plain = path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));
             ensure!(
-                path.is_absolute() && plain && path.starts_with(DATA) && path != Path::new(DATA),
+                android_file(log.trim_end_matches('/')) && log.starts_with("/data/") && log.trim_end_matches('/') != DATA,
                 "[wipe] logs: {log} is not a folder inside {DATA}"
             );
         }
@@ -512,6 +652,12 @@ impl DeviceConfig {
         if let Some(firmware) = &cfg.firmware {
             let name = &firmware.partition;
             ensure!(!name.is_empty() && !name.contains('/'), "[firmware] partition: {name} is not a partition's name");
+            for processor in &firmware.processors {
+                ensure!(
+                    !processor.is_empty() && !processor.contains('/') && !processor.contains(char::is_whitespace),
+                    "[firmware] processors: {processor:?} is not a remote processor's name"
+                );
+            }
         }
         for name in &cfg.partitions.mounted {
             ensure!(!name.is_empty() && !name.contains('/'), "[partitions] mounted: {name} is not a partition's name");
@@ -525,6 +671,12 @@ impl DeviceConfig {
             );
         }
         for s in &cfg.services {
+            ensure!(
+                s.ready_property_value.is_none() || s.ready_property.is_some(),
+                "[[service]] {}: ready_property_value needs ready_property",
+                s.path
+            );
+            ensure!(s.ready_timeout_secs != Some(0), "[[service]] {}: ready_timeout_secs must be positive", s.path);
             ensure!(s.user.is_none() || !s.groups.is_empty(), "[[service]] {}: a program given a user is given its group too", s.path);
             for name in s.user.iter().chain(&s.groups) {
                 ensure!(!name.is_empty() && !name.contains(char::is_whitespace), "[[service]] {}: {name:?} is not an account's name", s.path);
@@ -533,6 +685,38 @@ impl DeviceConfig {
                 ensure!(capability(name).is_some(), "[[service]] {}: {name} is not a capability init knows", s.path);
             }
         }
+        let mut overridden = std::collections::BTreeSet::new();
+        for s in &cfg.key_services {
+            ensure!(
+                s.path.starts_with('/') && !s.path.contains('\\')
+                    && s.path.split('/').skip(1).all(|part| !part.is_empty() && part != "." && part != ".."),
+                "[[key_service]] {}: path must name a program from the root of the phone",
+                s.path
+            );
+            ensure!(overridden.insert(&s.path), "[[key_service]] {}: the program is overridden twice", s.path);
+            ensure!(
+                s.user.is_some() || s.groups.is_some() || s.capabilities.is_some() || s.libraries.is_some() || s.ready_timeout_secs.is_some(),
+                "[[key_service]] {}: no runtime setting is overridden",
+                s.path
+            );
+            ensure!(
+                s.user.is_none() || s.groups.as_ref().is_some_and(|groups| !groups.is_empty()),
+                "[[key_service]] {}: a user override needs its primary group",
+                s.path
+            );
+            ensure!(
+                s.groups.as_ref().is_none_or(|groups| !groups.is_empty()),
+                "[[key_service]] {}: groups must include a primary group",
+                s.path
+            );
+            for name in s.user.iter().chain(s.groups.iter().flatten()) {
+                ensure!(!name.is_empty() && !name.contains(char::is_whitespace), "[[key_service]] {}: {name:?} is not an account's name", s.path);
+            }
+            for name in s.capabilities.iter().flatten() {
+                ensure!(capability(name).is_some(), "[[key_service]] {}: {name} is not a capability init knows", s.path);
+            }
+            ensure!(s.ready_timeout_secs != Some(0), "[[key_service]] {}: ready_timeout_secs must be positive", s.path);
+        }
         for folder in &cfg.backup.data_skipped {
             let path = Path::new(folder);
             let plain = path.components().all(|c| matches!(c, std::path::Component::Normal(_)));
@@ -540,7 +724,10 @@ impl DeviceConfig {
         }
         if let Some(haptics) = &cfg.haptics {
             let file = &haptics.resonance;
-            ensure!(Path::new(file).is_absolute(), "[haptics] resonance: {file} is not an absolute path");
+            ensure!(android_file(file), "[haptics] resonance: {file} is not an absolute path");
+            if let Some(period) = &haptics.period {
+                ensure!(android_file(period), "[haptics] period: {period} is not an absolute path");
+            }
             let Strength { lightest, strongest } = haptics.strength;
             ensure!(
                 0.0 < lightest && lightest < strongest && strongest <= 1.0,
@@ -548,10 +735,8 @@ impl DeviceConfig {
             );
         }
         if let Some(logd) = &cfg.logd {
-            for library in &logd.libraries {
-                let path = Path::new(library);
-                let plain = path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));
-                ensure!(path.is_absolute() && plain && path.file_name().is_some(), "[logd] libraries: {library} is not an absolute path to a file");
+            for library in logd.program.iter().chain(&logd.event_tags).chain(&logd.libraries) {
+                ensure!(android_file(library), "[logd]: {library} is not an absolute path to a file");
             }
         }
         for owners in &cfg.owners {
@@ -561,9 +746,7 @@ impl DeviceConfig {
             ensure!(owners.mode <= 0o7777, "[[owners]] mode {:o} is not a file's mode", owners.mode);
             ensure!(!owners.paths.is_empty(), "[[owners]] for {}:{} names no file", owners.user, owners.group);
             for file in &owners.paths {
-                let path = Path::new(file);
-                let plain = path.components().all(|c| matches!(c, std::path::Component::RootDir | std::path::Component::Normal(_)));
-                ensure!(path.is_absolute() && plain && path.file_name().is_some(), "[[owners]] paths: {file} is not an absolute path to a file");
+                ensure!(android_file(file), "[[owners]] paths: {file} is not an absolute path to a file");
             }
         }
         if let Some(stock) = &cfg.stock {
@@ -581,6 +764,7 @@ impl DeviceConfig {
             );
         }
         if let Some(wlan) = &cfg.wlan {
+            ensure!((1..=180).contains(&wlan.interface_timeout_secs), "[wlan] interface_timeout_secs must be between 1 and 180");
             ensure!(wlan.probe.starts_with("http://"), "[wlan] probe: {} is not a plain HTTP address", wlan.probe);
             for file in &wlan.firmware {
                 let name = Path::new(&file.name);
@@ -596,10 +780,22 @@ impl DeviceConfig {
                         );
                         ensure!(plain && !file.path.is_empty(), "[wlan] firmware: {} is not a path from the top of {partition}", file.path);
                     }
-                    None => ensure!(path.is_absolute(), "[wlan] firmware: {} is not an absolute path", file.path),
+                    None => ensure!(android_file(&file.path), "[wlan] firmware: {} is not an absolute path", file.path),
                 }
             }
         }
+        if let Some(update) = &cfg.update {
+            ensure!(update.server.starts_with("https://"), "[update] server must use HTTPS");
+        }
+        let repo = &cfg.self_update.repository;
+        let parts: Vec<_> = repo.split('/').collect();
+        ensure!(
+            parts.len() == 2 && parts.iter().all(|p| {
+                !p.is_empty() && *p != "." && *p != ".."
+                    && p.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+            }),
+            "[self_update] repository must be owner/repository"
+        );
         Ok(cfg)
     }
 }
@@ -699,7 +895,7 @@ mod tests {
             [Write { path: "/sys/class/touch/touch_dev/enable_touch_raw".into(), value: "0".into() }],
             "its controller reports positions itself"
         );
-        assert_eq!(cfg.firmware, Some(FirmwarePartition { partition: "modem".into() }));
+        assert_eq!(cfg.firmware, Some(FirmwarePartition { partition: "modem".into(), processors: Vec::new() }));
         assert_eq!(cfg.partitions.mounted, ["persist"], "the secure world keeps its own files there");
         let [post_boot] = &cfg.services[..] else { panic!("one program: those that use the phone's keys are read from the phone's own partitions") };
         assert_eq!(post_boot.path, "/vendor/bin/sh");
@@ -947,5 +1143,144 @@ mod tests {
         assert!(!report.uses(Path::new("/vendor")));
         let nezha = DeviceConfig::parse(include_str!("../../../devices/nezha.toml")).unwrap();
         assert!(nezha.services[0].uses(Path::new("/vendor")), "its shell and its libraries are the vendor partition's");
+    }
+
+    #[test]
+    fn service_readiness_requires_the_promised_property_value() {
+        let cfg = DeviceConfig::parse(
+            "[device]\ncodename = \"x\"\n[[service]]\npath = \"/vendor/bin/qseecomd\"\n\
+             ready_property = \"vendor.sys.listeners.registered\"\nready_property_value = \"true\"\n",
+        ).unwrap();
+        let s = &cfg.services[0];
+        for value in [None, Some(""), Some("false"), Some("0"), Some("1")] {
+            assert!(!s.property_ready(value), "{value:?} does not promise registered listeners");
+        }
+        assert!(s.property_ready(Some("true")));
+        assert_eq!(s.ready_timeout(), std::time::Duration::from_secs(20));
+    }
+
+    #[test]
+    fn service_readiness_keeps_legacy_nonempty_signals() {
+        let cfg = DeviceConfig::parse(
+            "[device]\ncodename = \"x\"\n[[service]]\npath = \"/vendor/bin/a\"\nready_property = \"vendor.a\"\n",
+        ).unwrap();
+        let s = &cfg.services[0];
+        assert!(!s.property_ready(None));
+        assert!(!s.property_ready(Some("")));
+        assert!(s.property_ready(Some("registered")));
+    }
+
+    #[test]
+    fn service_readiness_rejects_an_orphan_value_and_zero_timeout() {
+        let base = "[device]\ncodename = \"x\"\n[[service]]\npath = \"/vendor/bin/a\"\n";
+        assert!(DeviceConfig::parse(&format!("{base}ready_property_value = \"true\"\n")).is_err());
+        assert!(DeviceConfig::parse(&format!("{base}ready_timeout_secs = 0\n")).is_err());
+    }
+
+    #[test]
+    fn key_service_settings_keep_the_discovered_interface_and_arguments() {
+        let cfg = DeviceConfig::parse(
+            "[device]\ncodename = \"x\"\n[[service]]\npath = \"/odm/bin/hw/se\"\n\
+             args = [\"--device\", \"eSE1\"]\nuser = \"system\"\ngroups = [\"nfc\", \"system\"]\n\
+             libraries = [\"/vendor/lib64\"]\nready_service = \"android.hardware.secure_element.ISecureElement/eSE1\"\n\
+             registers = [\"vendor.example.IElement/default\"]\n\
+             [[key_service]]\npath = \"/odm/bin/hw/se\"\nuser = \"root\"\ngroups = [\"nfc\", \"root\"]\nready_timeout_secs = 45\n",
+        ).unwrap();
+        let mut s = cfg.services[0].clone();
+        let original = s.clone();
+        assert!(cfg.key_services[0].apply(&mut s));
+        assert_eq!(s.user.as_deref(), Some("root"));
+        assert_eq!(s.groups, ["nfc", "root"]);
+        assert_eq!(s.ready_timeout(), std::time::Duration::from_secs(45));
+        assert_eq!(s.args, original.args);
+        assert_eq!(s.libraries, original.libraries);
+        assert_eq!(s.ready_service, original.ready_service);
+        assert_eq!(s.registers, original.registers);
+        let mut other = original.clone();
+        other.path = "/odm/bin/hw/other".into();
+        let before = other.clone();
+        assert!(!cfg.key_services[0].apply(&mut other));
+        assert_eq!(other, before);
+    }
+
+    #[test]
+    fn key_service_settings_validate_paths_credentials_and_capabilities() {
+        let base = "[device]\ncodename = \"x\"\n[[key_service]]\n";
+        for path in ["relative/se", "/odm/../vendor/se", "/odm//se", "/odm/./se", "/"] {
+            assert!(DeviceConfig::parse(&format!("{base}path = \"{path}\"\nready_timeout_secs = 45\n")).is_err());
+        }
+        let named = format!("{base}path = \"/odm/bin/hw/se\"\n");
+        for settings in [
+            "",
+            "user = \"root\"\n",
+            "groups = []\n",
+            "user = \"\"\ngroups = [\"root\"]\n",
+            "groups = [\"bad group\"]\n",
+            "capabilities = [\"WAKE\"]\n",
+            "ready_timeout_secs = 0\n",
+        ] {
+            assert!(DeviceConfig::parse(&format!("{named}{settings}")).is_err(), "{settings:?}");
+        }
+        let twice = format!("{named}ready_timeout_secs = 45\n[[key_service]]\npath = \"/odm/bin/hw/se\"\nready_timeout_secs = 30\n");
+        assert!(DeviceConfig::parse(&twice).is_err());
+    }
+
+    #[test]
+    fn key_service_settings_can_replace_libraries_and_clear_capabilities() {
+        let cfg = DeviceConfig::parse(
+            "[device]\ncodename = \"x\"\n[[service]]\npath = \"/vendor/bin/a\"\ncapabilities = [\"WAKE_ALARM\"]\n\
+             [[key_service]]\npath = \"/vendor/bin/a\"\ncapabilities = []\nlibraries = [\"/dev/compat/lib64\"]\n",
+        ).unwrap();
+        let mut s = cfg.services[0].clone();
+        cfg.key_services[0].apply(&mut s);
+        assert!(s.capabilities.is_empty());
+        assert_eq!(s.libraries, ["/dev/compat/lib64"]);
+    }
+
+    #[test]
+    fn key_service_rmx5010_matches_the_working_recovery_credentials() {
+        let cfg: DeviceConfig = toml::from_str(include_str!("../../../devices/rmx5010.toml")).unwrap();
+        assert_eq!(cfg.device.codename, "rmx5010");
+        let [element, weaver] = &cfg.key_services[..] else { panic!("the two recovery-specific runtimes") };
+        assert_eq!(element.path, "/odm/bin/hw/android.hardware.secure_element-service.qti");
+        assert_eq!(element.user.as_deref(), Some("root"));
+        assert_eq!(element.groups.as_ref().unwrap(), &["nfc", "root"]);
+        assert_eq!(weaver.path, "/odm/bin/hw/android.hardware.weaver-service.nxp");
+        assert_eq!(weaver.user.as_deref(), Some("root"));
+        assert_eq!(weaver.groups.as_ref().unwrap(), &["root", "drmrpc"]);
+        assert_eq!(weaver.capabilities.as_ref().unwrap(), &["WAKE_ALARM"]);
+    }
+
+    #[test]
+    fn rmx5010_uses_hardware_identity_and_real_efs_partitions() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/rmx5010.toml")).unwrap();
+        assert!(!cfg.device.model_from_system);
+        assert_eq!(cfg.device.model, "realme GT7 Pro");
+        assert_eq!(cfg.backup.efs, ["modemst1", "modemst2", "oplusstanvbk_a", "oplusstanvbk_b", "oplusdycnvbk", "persist"]);
+        assert_eq!(cfg.firmware.unwrap().processors, ["3000000.remoteproc-adsp"]);
+        assert_eq!(cfg.haptics.unwrap().period.as_deref(), Some("/sys/class/qcom-haptics/t_lra_us"));
+        assert_eq!(cfg.wlan.unwrap().interface, "wlan0");
+        assert!(cfg.logd.unwrap().program.is_some());
+        assert!(!cfg.self_update.enabled, "no RMX5010 release repository has been published");
+    }
+
+    #[test]
+    fn update_sources_are_explicit_and_defaults_keep_the_original_protocol() {
+        let base = "[device]\ncodename = \"x\"\n";
+        let miui = DeviceConfig::parse(&format!("{base}[update]\nserver = \"https://update.example/query\"\n")).unwrap();
+        assert_eq!(miui.update.unwrap().protocol, UpdateProtocol::Miui);
+        let manifest = DeviceConfig::parse(&format!("{base}[update]\nserver = \"https://updates.example/rmx5010.json\"\nprotocol = \"manifest\"\n")).unwrap();
+        assert_eq!(manifest.update.unwrap().protocol, UpdateProtocol::Manifest);
+        for body in [
+            "[update]\nserver = \"http://updates.example/manifest.json\"",
+            "[self_update]\nrepository = \"owner/repo/other\"",
+            "[self_update]\nrepository = \"../repo\"",
+            "[self_update]\nrepository = \"owner/repo?query\"",
+            "[firmware]\npartition = \"modem\"\nprocessors = [\"../state\"]",
+            "[logd]\nprogram = \"relative/logd\"\nlibraries = []",
+            "[haptics]\nresonance = \"/sys/frequency\"\nperiod = \"relative/period\"\nstrength = {lightest = 0.25, strongest = 0.75}",
+        ] {
+            assert!(DeviceConfig::parse(&format!("{base}{body}\n")).is_err(), "{body}");
+        }
     }
 }

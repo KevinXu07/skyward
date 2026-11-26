@@ -168,10 +168,12 @@ fn normal_max(max: u32) -> Result<u32> {
         let cell: [u8; 4] = bytes.as_slice().try_into().map_err(|_| anyhow!("{} is not one cell", path.display()))?;
         Ok(u32::from_be_bytes(cell))
     };
-    let (normal, full) = NORMAL_MAX
-        .iter()
-        .find(|(normal, _)| node.join(normal).exists())
-        .with_context(|| format!("panel {name} gives its normal maximum as none of {NORMAL_MAX:?}"))?;
+    let Some((normal, full)) = NORMAL_MAX.iter().find(|(normal, _)| node.join(normal).exists()) else {
+        // A panel that names no normal maximum of its own: the backlight's
+        // whole range, whose top the stock system's slider may keep for
+        // strong sunlight.
+        return Ok(max);
+    };
     let (normal, full) = (cell(normal)?, cell(full)?);
     ensure!(normal > 0 && normal <= full, "panel {name}: normal maximum {normal} out of {full}");
     Ok((f64::from(max) * f64::from(normal) / f64::from(full)).round() as u32)
@@ -1027,7 +1029,11 @@ fn installed(cfg: &DeviceConfig, info: &skyward_info::DeviceInfo) -> Result<Inst
     let props = skyward_info::installed_props(slot)?;
     let prop = |name: &str| props.get(name).cloned().with_context(|| format!("the installed system says no {name}"));
     Ok(Installed {
-        device: prop("ro.product.mod_device")?,
+        device: if cfg.update.as_ref().is_some_and(|u| u.protocol == skyward_config::UpdateProtocol::Manifest) {
+            cfg.device.codename.clone()
+        } else {
+            prop("ro.product.mod_device")?
+        },
         version: prop(&cfg.device.os_version_prop)?,
         android: prop("ro.build.version.release")?,
         unlocked: skyward_block::boot_param("androidboot.flash.locked")?.as_deref() == Some("0"),
@@ -1255,7 +1261,13 @@ impl<'a> Pages<'a> {
         let inputs = Inputs::open(w, h, cfg.touch.writes.clone())?;
         let started = Instant::now();
         let control = Control::open()?;
-        let haptics = cfg.haptics.as_ref().map(Haptics::open).transpose()?;
+        let haptics = cfg.haptics.as_ref().and_then(|h| match Haptics::open(h) {
+            Ok(motor) => Some(motor),
+            Err(e) => {
+                eprintln!("haptics unavailable: {e:#}");
+                None
+            }
+        });
         let backlight = Backlight::open()?;
         let first = match &request.work {
             Work::Fastboot => Screen::Fastboot,
@@ -1275,6 +1287,7 @@ impl<'a> Pages<'a> {
         };
         let mut app = App::new(first, w, h, cfg.display.density as f32 / 160.0);
         app.set_screen_corners(cfg.display.corner_radius as f32);
+        app.set_screen_corner_mask(cfg.display.mask_corners);
         // The settings kept from the starts before are back before the first
         // frame, and before file transfer starts with its switch and the time
         // zone. The pages speak the language chosen then, or else the one the
@@ -2613,8 +2626,13 @@ impl Pages<'_> {
             Effect::StopDownload => self.downloader.as_ref().context("there is no download to stop")?.stop(),
             Effect::CheckSkyward => {
                 ensure!(self.skyward_checker.is_none(), "GitHub is being asked already");
+                if !cfg.self_update.enabled {
+                    self.app.skyward_checked(Err(Unanswered::Failed("No Skyward release source is configured for this device.".into())));
+                    return Ok(Vec::new());
+                }
                 let probe = cfg.wlan.as_ref().context("the phone's WLAN is not brought up")?.probe.clone();
-                let task = updates::Task::CheckSkyward { probe, codename: cfg.device.codename.clone() };
+                let latest = format!("https://api.github.com/repos/{}/releases/latest", cfg.self_update.repository);
+                let task = updates::Task::CheckSkyward { probe, codename: cfg.device.codename.clone(), latest };
                 self.skyward_checker = Some(updates::Worker::start(task, self.servers.clone())?);
             }
             // The zip goes into the recovery's own folder, which is
@@ -2940,11 +2958,14 @@ impl Pages<'_> {
     /// system is called is the page's to report when it cannot be read.
     fn check_update(&mut self) -> Result<()> {
         ensure!(self.checker.is_none(), "the update server is being asked already");
-        let server = self.cfg.update.as_ref().context("the phone's update server is not known")?.server.clone();
+        let Some(source) = self.cfg.update.clone() else {
+            self.app.update_checked(Err(Unanswered::Failed("No ROM update source is configured for this device.".into())), Have::Nothing);
+            return Ok(());
+        };
         let probe = self.cfg.wlan.as_ref().context("the phone's WLAN is not brought up")?.probe.clone();
         match installed(self.cfg, &self.info) {
             Ok(installed) => {
-                self.checker = Some(updates::Worker::start(updates::Task::Check { server, probe, installed }, self.servers.clone())?)
+                self.checker = Some(updates::Worker::start(updates::Task::Check { source, probe, installed }, self.servers.clone())?)
             }
             Err(e) => self.app.update_checked(Err(Unanswered::Failed(format!("{e:#}"))), Have::Nothing),
         }
@@ -2954,11 +2975,11 @@ impl Pages<'_> {
     /// Download `release`'s full package into internal storage.
     fn download(&mut self, release: Release, now: u64) -> Result<()> {
         ensure!(self.downloader.is_none(), "the full package is being downloaded already");
-        let server = self.cfg.update.as_ref().context("the phone's update server is not known")?.server.clone();
+        let source = self.cfg.update.as_ref().context("the phone's update server is not known")?.clone();
         let path = downloaded(&release);
         match installed(self.cfg, &self.info) {
             Ok(installed) => {
-                let task = updates::Task::Download { server, installed, release, path };
+                let task = updates::Task::Download { source, installed, release, path };
                 self.downloader = Some(updates::Worker::start(task, self.servers.clone())?);
             }
             Err(e) => {

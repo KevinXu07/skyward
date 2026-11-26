@@ -1,0 +1,7 @@
+{
+  "Cgroups": [],
+  "Cgroups2": {
+    "Path": "/sys/fs/cgroup",
+    "Controllers": []
+  }
+}

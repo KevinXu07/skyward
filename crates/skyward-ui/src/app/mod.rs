@@ -1189,6 +1189,8 @@ pub struct App {
     backdrop: Option<Canvas>,
     /// How round the screen's corners are, in pixels.
     corners: f32,
+    /// Apply the display's own mask after composing all page layers.
+    mask_corners: bool,
     dirty: bool,
     w: u32,
     h: u32,
@@ -1255,6 +1257,7 @@ impl App {
             cols: 0,
             backdrop: None,
             corners: 0.0,
+            mask_corners: false,
             dirty: true,
             w,
             h,
@@ -1266,6 +1269,12 @@ impl App {
     /// leading corners of a page sliding over another.
     pub fn set_screen_corners(&mut self, radius: f32) {
         self.corners = radius;
+    }
+
+    /// Recoveries without a system compositor need their own display mask.
+    pub fn set_screen_corner_mask(&mut self, enabled: bool) {
+        self.mask_corners = enabled;
+        self.dirty = true;
     }
 
     pub fn theme(&self) -> Theme {

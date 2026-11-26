@@ -71,6 +71,8 @@ fn program(path: &str, libraries: &[&str], user: &str, groups: &[&str]) -> Servi
         libraries: strings(libraries),
         oneshot: false,
         ready_property: None,
+        ready_property_value: None,
+        ready_timeout_secs: None,
         ready_service: None,
         registers: Vec::new(),
         ready_hardware_service: None,
@@ -96,7 +98,7 @@ const BOOT: &str = "android.hardware.boot.IBootControl/default";
 /// The listeners of the secure world, which every phone here starts the
 /// same.
 fn listeners() -> Service {
-    Service { ready_property: Some("vendor.sys.listeners.registered".into()), ..program("/vendor/bin/qseecomd", &ON_VENDOR, "root", &["root", "drmrpc"]) }
+    Service { ready_property: Some("vendor.sys.listeners.registered".into()), ready_property_value: Some("true".into()), ..program("/vendor/bin/qseecomd", &ON_VENDOR, "root", &["root", "drmrpc"]) }
 }
 
 /// The builds of the hardware a partition's main descriptions are named
@@ -275,7 +277,7 @@ fn ishtar_s_programs_are_found_as_they_were_started_on_the_phone_and_its_opener_
             registers: strings(&[SHARED_SECRET, CLOCK, PROVISIONING]),
             ..program("/vendor/bin/hw/android.hardware.security.keymint-service-qti", &ON_VENDOR, "system", &["system", "drmrpc"])
         }),
-        Started::from(Service { ready_property: Some("hwservicemanager.ready".into()), ..program("/mnt/system_ext/bin/hwservicemanager", &ON_SYSTEM, "system", &["system", "readproc"]) }),
+        Started::from(Service { ready_property: Some("hwservicemanager.ready".into()), ready_property_value: Some("true".into()), ..program("/mnt/system_ext/bin/hwservicemanager", &ON_SYSTEM, "system", &["system", "readproc"]) }),
         Started::from(Service {
             ready_hardware_service: Some("android.hardware.gatekeeper@1.0::IGatekeeper/default".into()),
             ..program("/vendor/bin/hw/android.hardware.gatekeeper@1.0-service-qti", &ON_VENDOR, "system", &["system"])
@@ -423,4 +425,53 @@ fn every_phone_s_init_names_the_build_its_vendor_partition_describes_after_its_c
             assert_eq!(naming::steps(&phone(codename, &named)).unwrap(), [], "{codename}, named {chip}");
         }
     }
+}
+
+#[test]
+fn recovery_overrides_keep_the_discovered_sockets_environment_and_interfaces() {
+    let mut steps = secure::steps(&phone("nezha", &[("ro.boot.hardware", "qcom")])).unwrap();
+    let original = steps.clone();
+    let cfg = skyward_config::DeviceConfig::parse(
+        "[device]\ncodename = \"x\"\n[[key_service]]\n\
+         path = \"/vendor/bin/qseecomd\"\nuser = \"root\"\ngroups = [\"root\", \"drmrpc\"]\nready_timeout_secs = 45\n",
+    ).unwrap();
+    secure::apply_overrides(&mut steps, &cfg.key_services).unwrap();
+    let (Step::Start(changed), Step::Start(before)) = (&steps[0], &original[0]) else { panic!("listeners start first") };
+    assert!(changed.anew, "a left-over process must take the new runtime settings");
+    assert_eq!(changed.sockets, before.sockets);
+    assert_eq!(changed.environment, before.environment);
+    assert_eq!(changed.service.args, before.service.args);
+    assert_eq!(changed.service.ready_property, before.service.ready_property);
+    assert_eq!(changed.service.ready_property_value.as_deref(), Some("true"));
+    assert_eq!(changed.service.ready_timeout_secs, Some(45));
+    assert_eq!(steps[1..], original[1..]);
+}
+
+#[test]
+fn an_override_for_a_missing_key_service_is_reported() {
+    let mut steps = secure::steps(&phone("nezha", &[("ro.boot.hardware", "qcom")])).unwrap();
+    let cfg = skyward_config::DeviceConfig::parse(
+        "[device]\ncodename = \"x\"\n[[key_service]]\n\
+         path = \"/odm/bin/hw/no-longer-here\"\nuser = \"root\"\ngroups = [\"root\"]\n",
+    ).unwrap();
+    let error = secure::apply_overrides(&mut steps, &cfg.key_services).unwrap_err();
+    assert!(error.to_string().contains("/odm/bin/hw/no-longer-here"));
+    assert!(error.to_string().contains("found 0"));
+}
+
+#[test]
+fn an_nxp_named_weaver_uses_the_secure_element_service() {
+    let mut read = phone("nezha", &[("ro.boot.hardware", "qcom")]);
+    let weaver = read.programs.iter_mut().find(|program| program.path.ends_with("weaver-service.thales")).unwrap();
+    weaver.path = "/odm/bin/hw/android.hardware.weaver-service.nxp".into();
+    let tree = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(tree.path().join("bin/hw")).unwrap();
+    std::fs::write(tree.path().join("bin/hw/android.hardware.weaver-service.nxp"), b"").unwrap();
+    read.partitions.iter_mut().find(|partition| partition.name == "odm").unwrap().at = tree.path().to_path_buf();
+    let steps = secure::steps(&read).unwrap();
+    let names = names(&steps);
+    let at = names.iter().position(|name| *name == "android.hardware.weaver-service.nxp").unwrap();
+    assert_eq!(names[at - 1], "(the secure element service)");
+    let Step::Start(started) = &steps[at] else { panic!("the Weaver is started") };
+    assert!(started.anew, "NXP keeps a handle to the recovery's OMAPI service");
 }

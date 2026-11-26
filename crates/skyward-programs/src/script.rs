@@ -90,8 +90,11 @@ enum Section {
 
 /// Read a script. Of what a `service` section may say, the lines that do
 /// not bear on how a recovery starts the program are passed over, as are
-/// sections of kinds other than the three read here.
+/// sections of kinds other than the three read here. A script a phone
+/// maker's editor has saved may begin with the byte-order mark, which
+/// begins no word of the language: passed over as well.
 pub fn read(text: &str) -> Result<Script> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut script = Script::default();
     let mut section = Section::None;
     for (number, words) in lines(text)? {
@@ -132,7 +135,8 @@ pub fn read(text: &str) -> Result<Script> {
 /// The lines of a script that hold words, each with the number of the line
 /// it begins on and its words, split as init splits them: at blanks; with
 /// what is between double quotes kept as it is; with a `#` where a word
-/// would begin leaving the rest of the line out; and with a backslash
+/// would begin leaving the rest of the line out, and, on a phone maker that
+/// writes them so, `//` too; and with a backslash
 /// taking the character after it as it is, or, before `n`, `r` or `t`, as
 /// the character C writes so, or, before the end of the line, carrying the
 /// line on in the next past the blanks that one begins with.
@@ -154,6 +158,9 @@ fn lines(text: &str) -> Result<Vec<(usize, Vec<String>)>> {
             }
             ' ' | '\t' | '\r' => words.extend(word.take()),
             '#' if word.is_none() => {
+                while chars.next_if(|&c| c != '\n').is_some() {}
+            }
+            '/' if word.is_none() && chars.peek() == Some(&'/') => {
                 while chars.next_if(|&c| c != '\n').is_some() {}
             }
             '"' => {
@@ -392,6 +399,26 @@ mod tests {
         assert_eq!((program.path.as_str(), program.args.len()), ("/a#b", 0), "inside a word it is a character like any other");
         assert_eq!(program.user.as_deref(), Some("system"), "a comment does not carry on in the next line");
         assert_eq!(program.environment, [("FLAG".to_string(), "true".to_string()), ("TEXT".to_string(), "a # b \\n".to_string())], "between quotes nothing is read but the quote that ends them");
+    }
+
+    #[test]
+    fn a_slash_slash_where_a_word_would_begin_leaves_the_rest_of_the_line_out() {
+        let script = read(
+            "//move to odm to control project\n\
+             \x20//service vendor.contexthub-default /vendor/bin/hw/a\n\
+             \x20service a /a//b // the program\n\
+             \x20   user system\n",
+        )
+        .unwrap();
+        let program = &script.programs[0];
+        assert_eq!(program.path, "/a//b", "inside a word it is a character like any other");
+        assert_eq!(program.user.as_deref(), Some("system"), "a phone maker that writes its comments so has them read as none");
+    }
+
+    #[test]
+    fn a_byte_order_mark_before_a_comment_is_passed_over() {
+        let script = read("\u{feff}// a script an editor has saved\nservice a /a\n    user system\n").unwrap();
+        assert_eq!(script.programs[0].user.as_deref(), Some("system"));
     }
 
     #[test]

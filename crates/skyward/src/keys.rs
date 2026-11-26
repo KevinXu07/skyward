@@ -5,7 +5,7 @@
 //! otherwise after an update is followed as it is.
 
 use anyhow::{Context, Result};
-use skyward_config::Service;
+use skyward_config::{Service, ServiceOverride};
 use skyward_programs::naming::{self, Does};
 use skyward_programs::phone::{self, Partition, Phone, PARTITIONS};
 use skyward_programs::secure::{self, Step};
@@ -33,14 +33,19 @@ pub struct Found {
 /// `libraries` is where the libraries the phone's partitions were built
 /// against are opened, on a phone that carries them as a bundle of their
 /// own: each of its programs is given the folder among its own.
-pub fn found(slot: skyward_vab::Slot, libraries: Option<&Path>) -> Result<Found> {
+/// `overrides` supplies only the runtime differences a recovery needs.
+pub fn found(slot: skyward_vab::Slot, libraries: Option<&Path>, overrides: &[ServiceOverride]) -> Result<Found> {
     let mut phone = read(slot, libraries)?;
     let unnamed = naming::steps(&phone)?;
     if !unnamed.is_empty() {
         name(&unnamed)?;
         phone = read(slot, libraries)?;
     }
-    Ok(Found { described: phone.told_of(), steps: secure::steps(&phone) })
+    let steps = secure::steps(&phone).and_then(|mut steps| {
+        secure::apply_overrides(&mut steps, overrides)?;
+        Ok(steps)
+    });
+    Ok(Found { described: phone.told_of(), steps })
 }
 
 /// The phone as the partitions of the slot's installed system describe it,
@@ -136,8 +141,15 @@ pub fn describe(steps: &[Step]) -> Vec<String> {
         for (name, value) in &program.environment {
             line.push_str(&format!("\n  with {name}={value}"));
         }
-        for ready in s.ready_property.iter().chain(&s.ready_service).chain(&s.ready_hardware_service) {
+        if let Some(property) = &s.ready_property {
+            let expected = s.ready_property_value.as_deref().unwrap_or("(any nonempty value)");
+            line.push_str(&format!("\n  ready with {property}={expected}"));
+        }
+        for ready in s.ready_service.iter().chain(&s.ready_hardware_service) {
             line.push_str(&format!("\n  ready with {ready}"));
+        }
+        if s.ready_timeout_secs.is_some() {
+            line.push_str(&format!("\n  ready within {} seconds", s.ready_timeout().as_secs()));
         }
         for name in &s.registers {
             line.push_str(&format!("\n  registering {name} as well"));

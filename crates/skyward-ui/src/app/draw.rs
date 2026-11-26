@@ -173,6 +173,9 @@ impl App {
             self.compose_charging(out, f, info, charge, now);
         }
         out.dim(self.curtain.level(now));
+        if self.mask_corners {
+            out.mask_corners(self.corners);
+        }
     }
 
     /// The charging screen, `level` of the way over the page drawn on `out`.
@@ -658,6 +661,44 @@ mod tests {
     use super::*;
     use crate::app::testing::*;
     use skyward_info::Charge;
+
+    #[test]
+    fn display_corner_mask_covers_still_pages_transitions_and_charging() {
+        let (f, i) = (fonts(), info());
+        let masked = |c: &Canvas| {
+            for (x, y) in [(0, 0), (W - 1, 0), (0, H - 1), (W - 1, H - 1)] {
+                let at = ((y * W + x) * 4) as usize;
+                assert_eq!(&c.data[at..at + 4], &[0, 0, 0, 255]);
+            }
+        };
+        for dark in [false, true] {
+            let mut app = App::new(Screen::Home, W, H, PPD);
+            app.state.dark = dark;
+            app.set_screen_corners(116.0);
+            let mut c = Canvas::new(W, H);
+            app.compose(&mut c, &f, &i, "12:00", 0);
+            if !dark {
+                assert_ne!(&c.data[..4], &[0, 0, 0, 255], "legacy configurations keep their unmasked output");
+            }
+            app.set_screen_corner_mask(true);
+            app.compose(&mut c, &f, &i, "12:00", 0);
+            masked(&c);
+            let first = c.data.clone();
+            app.compose(&mut c, &f, &i, "12:00", 0);
+            assert!(c.data == first, "redrawing does not darken the antialiased edge again");
+            tap_at(&mut app, &f, &i, Action::Open(Screen::Mount), 1000);
+            for now in [1000, 1050, 3000] {
+                app.compose(&mut c, &f, &i, "12:00", now);
+                masked(&c);
+            }
+            let charging = DeviceInfo { battery: Some(battery_at(64, Charge::Charging)), ..i.clone() };
+            app.plugged(4000, true);
+            for now in [4050, 4500] {
+                app.compose(&mut c, &f, &charging, "12:00", now);
+                masked(&c);
+            }
+        }
+    }
 
     #[test]
     fn a_page_drawn_a_band_at_a_time_is_the_page_drawn_whole() {

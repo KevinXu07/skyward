@@ -277,6 +277,30 @@ impl Canvas {
         }
     }
 
+    /// Black out the four corners of a whole display frame. Apply after
+    /// composing every layer, keeping the curved edge antialiased.
+    pub fn mask_corners(&mut self, radius: f32) {
+        assert!(self.whole(), "the display corner mask takes a whole frame");
+        let radius = radius.clamp(0.0, self.w.min(self.h) as f32 / 2.0);
+        let extent = radius.ceil() as u32;
+        for y in 0..extent {
+            let dy = radius - (y as f32 + 0.5);
+            for x in 0..extent {
+                let dx = radius - (x as f32 + 0.5);
+                let cover = (radius + 0.5 - dx.hypot(dy)).clamp(0.0, 1.0);
+                if cover >= 1.0 {
+                    break;
+                }
+                let keep = (cover * 256.0).round() as u32;
+                for (x, y) in [(x, y), (self.w - 1 - x, y), (x, self.h - 1 - y), (self.w - 1 - x, self.h - 1 - y)] {
+                    let at = ((y * self.w + x) * 4) as usize;
+                    let pixel: &mut [u8; 4] = (&mut self.data[at..at + 4]).try_into().expect("one RGBA pixel");
+                    *pixel = darken(*pixel, keep);
+                }
+            }
+        }
+    }
+
     /// Lay `layer`, whose top-left corner goes at (`x`, `y`), over this
     /// opaque canvas at `alpha` of its strength.
     pub fn lay(&mut self, layer: &Canvas, x: i32, y: i32, alpha: f32) {
@@ -1327,6 +1351,39 @@ mod tests {
             assert_eq!(at(5 + 6, y), 50 + 60, "past the corner the page is whole");
         }
         assert!(at(6, 2) > 0 && at(6, 2) < 60, "the curve is smoothed: {}", at(6, 2));
+    }
+
+    #[test]
+    fn display_corner_mask_is_symmetric_smoothed_and_preserves_the_interior() {
+        let mut c = Canvas::filled(20, 24, Rgba::rgb(220, 180, 140));
+        c.mask_corners(6.0);
+        let at = |x: u32, y: u32| &c.data[((y * c.w + x) * 4) as usize..((y * c.w + x) * 4 + 4) as usize];
+        for y in 0..6 {
+            for x in 0..6 {
+                assert_eq!(at(x, y), at(19 - x, y));
+                assert_eq!(at(x, y), at(x, 23 - y));
+                assert_eq!(at(x, y), at(19 - x, 23 - y));
+            }
+        }
+        assert_eq!(at(0, 0), &[0, 0, 0, 255]);
+        assert!(at(1, 1)[0] > 0 && at(1, 1)[0] < 220, "the curve has fractional coverage");
+        for (x, y) in [(6, 0), (0, 6), (10, 12), (19, 12), (10, 23)] {
+            assert_eq!(at(x, y), &[220, 180, 140, 255]);
+        }
+    }
+
+    #[test]
+    fn display_corner_mask_can_be_disabled_and_fits_small_frames() {
+        for (w, h) in [(0, 0), (1, 1), (3, 7), (8, 4)] {
+            let mut c = Canvas::filled(w, h, Rgba::rgb(220, 180, 140));
+            let original = c.data.clone();
+            c.mask_corners(0.0);
+            assert_eq!(c.data, original);
+            c.mask_corners(10_000.0);
+            let mut bounded = Canvas::filled(w, h, Rgba::rgb(220, 180, 140));
+            bounded.mask_corners(w.min(h) as f32 / 2.0);
+            assert_eq!(c.data, bounded.data);
+        }
     }
 
     #[test]

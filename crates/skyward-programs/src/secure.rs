@@ -7,7 +7,7 @@ use crate::description::{Described, Kind};
 use crate::phone::{Happens, Phone};
 use crate::script::{Program, Socket};
 use anyhow::{bail, ensure, Context, Result};
-use skyward_config::Service;
+use skyward_config::{Service, ServiceOverride};
 use std::path::Path;
 
 /// The key service, and the packages whose services it serves besides: it
@@ -51,9 +51,10 @@ enum Through {
 /// longer endings first: Thales' and NXP's go through Android's secure
 /// element service, and Goodix's, whose program is named after no maker,
 /// through Goodix's own.
-const WEAVERS: [(&str, Through); 3] = [
+const WEAVERS: [(&str, Through); 4] = [
     (".thales", Through::ElementService),
     (".nxp-qti", Through::ElementService),
+    (".nxp", Through::ElementService),
     ("weaver-service", Through::Own("vendor.goodix.hardware.secure_element_aidl.IGdxEse")),
 ];
 
@@ -138,7 +139,7 @@ pub enum Step {
 /// What a program is ready with.
 enum Ready {
     Nothing,
-    Property(&'static str),
+    Property(&'static str, &'static str),
     Service(String),
     HardwareService(String),
 }
@@ -153,7 +154,7 @@ pub fn steps(phone: &Phone) -> Result<Vec<Step>> {
     let mut out = Vec::new();
     let start = |out: &mut Vec<Step>, started: Started| out.push(Step::Start(Box::new(started)));
     if let Some(listeners) = named(phone, LISTENERS)? {
-        start(&mut out, started(phone, listeners, Ready::Property(LISTENERS_READY), Vec::new()));
+        start(&mut out, started(phone, listeners, Ready::Property(LISTENERS_READY, "true"), Vec::new()));
     }
     for opener in OPENERS {
         if let Some(program) = named(phone, opener)? {
@@ -174,7 +175,7 @@ pub fn steps(phone: &Phone) -> Result<Vec<Step>> {
             .iter()
             .find(|p| p.name == HARDWARE_DIRECTORY && phone.carries(p))
             .context("the phone has hardware services of the older kind, and no directory for them among the programs its scripts name")?;
-        start(&mut out, started(phone, directory, Ready::Property(HARDWARE_DIRECTORY_READY), Vec::new()));
+        start(&mut out, started(phone, directory, Ready::Property(HARDWARE_DIRECTORY_READY, "true"), Vec::new()));
     }
     let ready = |name: String, kind: Kind| match kind {
         Kind::Aidl => Ready::Service(name),
@@ -193,6 +194,25 @@ pub fn steps(phone: &Phone) -> Result<Vec<Step>> {
     let registers = besides(phone, program, &boot, alone);
     start(&mut out, started(phone, program, ready(boot, boot_kind), registers));
     Ok(out)
+}
+
+/// Apply recovery-specific runtime settings after discovering the phone's
+/// key services. An unmatched entry is an error rather than an adaptation
+/// silently lost after an update moves a program to another partition.
+pub fn apply_overrides(steps: &mut [Step], overrides: &[ServiceOverride]) -> Result<()> {
+    for settings in overrides {
+        let matching: Vec<_> = steps.iter_mut().filter_map(|step| match step {
+            Step::Start(started) if started.service.path == settings.path => Some(started.as_mut()),
+            _ => None,
+        }).collect();
+        ensure!(matching.len() == 1, "{}: expected one discovered key service to override, found {}", settings.path, matching.len());
+        let program = matching.into_iter().next().expect("one matching key service");
+        settings.apply(&mut program.service);
+        // A process left by an earlier recovery may still run with the
+        // installed system's credentials or libraries.
+        program.anew = true;
+    }
+    Ok(())
 }
 
 /// The description that tells of the service `name`, where it is the one
@@ -378,11 +398,11 @@ fn one<'a>(phone: &Phone, what: &str, candidates: Vec<&'a Program>) -> Result<Op
 /// says of starting it once: what a recovery starts it for is the service
 /// it registers.
 fn started(phone: &Phone, program: &Program, ready: Ready, registers: Vec<String>) -> Started {
-    let (ready_property, ready_service, ready_hardware_service) = match ready {
-        Ready::Nothing => (None, None, None),
-        Ready::Property(name) => (Some(name.to_string()), None, None),
-        Ready::Service(name) => (None, Some(name), None),
-        Ready::HardwareService(name) => (None, None, Some(name)),
+    let (ready_property, ready_property_value, ready_service, ready_hardware_service) = match ready {
+        Ready::Nothing => (None, None, None, None),
+        Ready::Property(name, value) => (Some(name.to_string()), Some(value.to_string()), None, None),
+        Ready::Service(name) => (None, None, Some(name), None),
+        Ready::HardwareService(name) => (None, None, None, Some(name)),
     };
     let service = Service {
         path: phone.started_from(&program.path),
@@ -390,6 +410,8 @@ fn started(phone: &Phone, program: &Program, ready: Ready, registers: Vec<String
         libraries: libraries_of(&program.path, phone.bundle.as_deref()),
         oneshot: false,
         ready_property,
+        ready_property_value,
+        ready_timeout_secs: None,
         ready_service,
         registers,
         ready_hardware_service,

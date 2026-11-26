@@ -95,15 +95,20 @@ pub fn newest(answer: &str, codename: &str, running: &str) -> Result<Newest> {
 /// Ask GitHub for Skyward's newest release, and its zip for the phone
 /// `codename` names, as the build of version `running`.
 pub fn ask(agent: &ureq::Agent, codename: &str, running: &str) -> Result<Newest> {
+    ask_at(agent, LATEST, codename, running)
+}
+
+/// The same release format from the repository that publishes this port.
+pub fn ask_at(agent: &ureq::Agent, latest: &str, codename: &str, running: &str) -> Result<Newest> {
     let mut response = agent
-        .get(LATEST)
+        .get(latest)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", API_VERSION)
         .header("User-Agent", format!("Skyward/{running}"))
         .call()
-        .with_context(|| format!("ask {LATEST}"))?;
+        .with_context(|| format!("ask {latest}"))?;
     let status = response.status();
-    let body = response.body_mut().read_to_string().with_context(|| format!("read the answer of {LATEST}"))?;
+    let body = response.body_mut().read_to_string().with_context(|| format!("read the answer of {latest}"))?;
     if !status.is_success() {
         bail!(refusal(status, &body));
     }

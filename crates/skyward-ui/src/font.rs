@@ -299,8 +299,9 @@ impl Fonts {
 /// The typefaces the recovery image carries, from the repository.
 #[cfg(test)]
 pub(crate) fn bundled() -> Fonts {
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources/fonts");
-    Fonts::load(format!("{dir}/MiSansVF.ttf"), 0, format!("{dir}/KirkMono-Regular.ttf")).unwrap()
+    let dir = std::env::var_os("SKYWARD_TEST_FONTS").map(std::path::PathBuf::from)
+        .unwrap_or_else(|| concat!(env!("CARGO_MANIFEST_DIR"), "/../../resources/fonts").into());
+    Fonts::load(dir.join("MiSansVF.ttf"), 0, dir.join("KirkMono-Regular.ttf")).unwrap()
 }
 
 #[cfg(test)]

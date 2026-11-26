@@ -1,0 +1,21 @@
+# A ramdisk without logd uses the installed system's program and a private
+# library directory prepared by Skyward before asking init to start it.
+# The first exec from init runs with AT_SECURE and discards loader
+# environment variables. Set the path after entering the recovery domain.
+service logd /system/bin/sh -c "export LD_LIBRARY_PATH=/skyward/logd/lib64:/system/lib64; exec /skyward/logd/logd"
+    override
+    class core
+    socket logd stream 0666 logd logd
+    socket logdr seqpacket 0666 logd logd
+    # LogListener requires SCM_CREDENTIALS, including for root writers.
+    socket logdw dgram+passcred 0222 logd logd
+    user root
+    group root system
+    seclabel u:r:recovery:s0
+    stdio_to_kmsg
+    onrestart setprop logd.ready false
+
+on fs
+    write /dev/event-log-tags "# content owned by logd"
+    chown logd logd /dev/event-log-tags
+    chmod 0644 /dev/event-log-tags

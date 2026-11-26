@@ -8,39 +8,85 @@ pub mod modprobe;
 /// Where a module source's files are in the recovery: the vendor_boot
 /// ramdisk's modules under /lib/modules, the vendor_dlkm and vendor
 /// partitions where they are mounted, and the kernel's own modules in
-/// system_dlkm, which it also keeps in one folder.
+/// system_dlkm, which a phone maker keeps in one folder, wherever it
+/// lays that folder out.
 pub fn source_dir(source: &str) -> Result<PathBuf> {
-    Ok(PathBuf::from(match source {
-        "vendor_boot" => "/lib/modules",
-        "vendor_dlkm" => "/vendor_dlkm/lib/modules",
-        "vendor" => "/vendor/lib/modules",
-        "system_dlkm" => "/system_dlkm/flatten/lib/modules",
+    Ok(match source {
+        "vendor_boot" => PathBuf::from("/lib/modules"),
+        "vendor_dlkm" => PathBuf::from("/vendor_dlkm/lib/modules"),
+        "vendor" => PathBuf::from("/vendor/lib/modules"),
+        "system_dlkm" => {
+            // The plain layout a partition of its own gives, or the
+            // flattened one, whichever the phone keeps.
+            let plain = Path::new("/system_dlkm/lib/modules");
+            let flat = Path::new("/system_dlkm/flatten/lib/modules");
+            if plain.is_dir() { plain.to_path_buf() } else { flat.to_path_buf() }
+        }
         _ => bail!("unknown module source {source:?}"),
-    }))
+    })
 }
 
-/// Load `names` (module names without `.ko`) with their dependencies. Each
-/// comes from the first of `dirs` that holds it, and its dependencies from
-/// that directory's modules.dep; a module the kernel already has counts as
-/// loaded. Returns the files loaded, dependencies first.
+/// Load `names` (module names without `.ko`) with their dependencies: the
+/// dependency graph of every source is read and the graphs merged, for a
+/// phone that splits its modules over partitions splits their dependencies
+/// over them too. Each module comes from the first of `dirs` that holds it;
+/// a module the kernel already has counts as loaded. Returns the files
+/// loaded, dependencies first.
 pub fn load(dirs: &[PathBuf], names: &[String]) -> Result<Vec<PathBuf>> {
-    let mut loaded = Vec::new();
-    for name in names {
-        let file = format!("{name}.ko");
-        let dir = dirs
-            .iter()
-            .find(|d| d.join(&file).is_file())
-            .ok_or_else(|| anyhow!("{file} is in none of {dirs:?}"))?;
-        let graph = parse_dep(dir)?;
-        for m in graph.load_order(std::slice::from_ref(&file)) {
-            let path = graph
-                .resolve_path(&m)
-                .ok_or_else(|| anyhow!("{m} is listed in {}/modules.dep but missing", dir.display()))?;
-            insmod(&path, "")?;
-            loaded.push(path);
+    let mut deps: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for dir in dirs {
+        if let Ok(graph) = parse_dep(dir) {
+            for (m, ds) in graph.deps {
+                deps.entry(m).or_default().extend(ds);
+            }
         }
     }
+    let mut order = Vec::new();
+    let mut seen = BTreeSet::new();
+    for name in names {
+        visit(&format!("{name}.ko"), &deps, &mut seen, &mut order);
+    }
+    let mut loaded = Vec::new();
+    for m in &order {
+        let path = dirs
+            .iter()
+            .find(|d| d.join(m).is_file())
+            .map(|d| d.join(m))
+            .ok_or_else(|| anyhow!("{m} is in none of {dirs:?}"))?;
+        if let Err(e) = insmod(&path, "") {
+            // A phone maker that builds one firmware for a family of phones
+            // lists the modules of every member of the family, and a module
+            // whose hardware a phone lacks says so as the kernel's no
+            // device, or, when it asks for what the phone's build of the
+            // kernel does not carry, as no such thing: passed over, as the
+            // stock system that loads the same list passes over them.
+            let reason = e.root_cause().downcast_ref::<std::io::Error>();
+            let tolerated = reason.is_some_and(|r| matches!(
+                r.raw_os_error(),
+                Some(19) | Some(2) | Some(22) // ENODEV, ENOENT, EINVAL
+            ));
+            if !tolerated {
+                return Err(e);
+            }
+            continue;
+        }
+        loaded.push(path);
+    }
     Ok(loaded)
+}
+
+/// Topologically ordered load list over the merged graph: `m` and, before
+/// it, its transitive dependencies, each once.
+fn visit(m: &str, deps: &BTreeMap<String, Vec<String>>, seen: &mut BTreeSet<String>, order: &mut Vec<String>) {
+    if !seen.insert(m.to_string()) {
+        return;
+    }
+    if let Some(ds) = deps.get(m) {
+        for d in ds {
+            visit(d, deps, seen, order);
+        }
+    }
+    order.push(m.to_string());
 }
 
 /// A `modules.dep` graph: each module file mapped to the module files it

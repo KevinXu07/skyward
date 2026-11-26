@@ -98,6 +98,7 @@ mod tests {
             name: "ishtar-ota_full-OS3.0.310.0.WMACNXM-user-16.0-0123456789.zip".into(),
             urls: vec!["https://ultimateota.d.miui.com/OS3.0.310.0.WMACNXM/ishtar-ota_full.zip".into()],
             md5: "0123456789abcdef0123456789abcdef".into(),
+            sha256: None,
             size: "7.1G".into(),
             length: Some(7_572_375_802),
         }

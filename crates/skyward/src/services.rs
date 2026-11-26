@@ -21,8 +21,7 @@ use std::time::{Duration, Instant};
 /// before it is started again.
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 
-/// How long a program gets to become what it says it will be.
-const READY_TIMEOUT: Duration = Duration::from_secs(20);
+/// How often a program's readiness is checked.
 const READY_POLL: Duration = Duration::from_millis(100);
 
 /// Where the kernel says the highest capability it knows.
@@ -220,9 +219,10 @@ fn end_left(s: &Service) -> Result<()> {
         }
     }
     wait_for(pid)?;
-    let until = Instant::now() + READY_TIMEOUT;
-    while s.ready_service.as_deref().is_some_and(registered) {
-        ensure!(Instant::now() < until, "{}, pid {pid}, is ended and still registered {} seconds on", s.path, READY_TIMEOUT.as_secs());
+    let timeout = s.ready_timeout();
+    let until = Instant::now().checked_add(timeout).context("the service readiness timeout is too large")?;
+    while s.ready_service.as_deref().is_some_and(registered) || s.ready_hardware_service.as_deref().is_some_and(registered_hardware) {
+        ensure!(Instant::now() < until, "{}, pid {pid}, is ended and still registered {} seconds on", s.path, timeout.as_secs());
         thread::sleep(READY_POLL);
     }
     skyward_sys::kmsg(&format!("{}: pid {pid}, left by an earlier recovery service, ended to be started anew", s.path))
@@ -323,16 +323,22 @@ fn set_capabilities(mask: u64) -> io::Result<()> {
 /// Wait until the program has what it says it will be ready with.
 fn ready(s: &Service) -> Result<()> {
     let waited_on = match (&s.ready_property, &s.ready_service, &s.ready_hardware_service) {
-        (Some(p), _, _) => format!("set no {p}"),
+        (Some(p), _, _) => match &s.ready_property_value {
+            Some(value) => format!("did not set {p}={value}"),
+            None => format!("set no {p}"),
+        },
         (_, Some(n), _) => format!("registered no {n}"),
         (_, _, Some(n)) => format!("registered no {n}"),
         _ => return Ok(()),
     };
-    let until = Instant::now() + READY_TIMEOUT;
+    let timeout = s.ready_timeout();
+    let until = Instant::now().checked_add(timeout).context("the service readiness timeout is too large")?;
     loop {
         if let Some(name) = &s.ready_property
-            && skyward_sys::prop(name).is_some_and(|v| !v.is_empty())
+            && let Some(value) = skyward_sys::prop(name)
+            && s.property_ready(Some(&value))
         {
+            skyward_sys::kmsg(&format!("{} is ready with {name}={value}", s.path))?;
             return Ok(());
         }
         // Either directory may itself be starting again, and until it
@@ -348,7 +354,9 @@ fn ready(s: &Service) -> Result<()> {
             return Ok(());
         }
         if Instant::now() >= until {
-            bail!("{} {waited_on} in {} seconds", s.path, READY_TIMEOUT.as_secs());
+            let process = running(&s.path).map_or_else(|| "no running process".to_string(), |pid| format!("pid {pid}"));
+            let observed = s.ready_property.as_ref().map(|name| format!("; {name}={:?}", skyward_sys::prop(name))).unwrap_or_default();
+            bail!("{} {waited_on} in {} seconds ({process}{observed})", s.path, timeout.as_secs());
         }
         thread::sleep(READY_POLL);
     }

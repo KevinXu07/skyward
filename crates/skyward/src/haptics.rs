@@ -56,7 +56,7 @@ impl Haptics {
     /// only as it is played.
     pub fn open(cfg: &skyward_config::Haptics) -> Result<Haptics> {
         let (path, dev) = motor()?;
-        let hz = resonance(&cfg.resonance)?;
+        let hz = resonance(&cfg.resonance, cfg.period.as_deref())?;
         let click = match cfg.click {
             Some(id) => {
                 eprintln!("haptics {}: clicks with waveform {id}, ticks made for a motor swinging at {hz} Hz", path.display());
@@ -151,11 +151,17 @@ fn takes_periodic(dev: &RawDevice) -> bool {
 
 /// The motor's resonant frequency in hertz, from the file the driver says
 /// it in, in tenths of a hertz.
-fn resonance(file: &str) -> Result<f32> {
+fn resonance(file: &str, period: Option<&str>) -> Result<f32> {
     let text = fs::read_to_string(file).with_context(|| format!("read {file}"))?;
     let tenths: u32 = text.split_whitespace().next().and_then(|n| n.parse().ok()).with_context(|| format!("{file} holds {text:?}"))?;
-    ensure!(tenths > 0, "{file} says the motor swings at 0 Hz");
-    Ok(tenths as f32 / 10.0)
+    if tenths > 0 {
+        return Ok(tenths as f32 / 10.0);
+    }
+    let period = period.with_context(|| format!("{file} says the motor swings at 0 Hz, and no period is configured"))?;
+    let text = fs::read_to_string(period).with_context(|| format!("read {period}"))?;
+    let micros: u32 = text.trim().parse().with_context(|| format!("{period} holds {text:?}"))?;
+    ensure!(micros > 0, "{period} says the motor has a zero period");
+    Ok(1_000_000.0 / micros as f32)
 }
 
 /// A click as the driver loaded it: the slot the kernel keeps it in, and
@@ -254,4 +260,29 @@ fn erase(dev: &File, id: i16) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unmeasured_motor_uses_its_drivers_period_until_frequency_is_known() {
+        let dir = tempfile::tempdir().unwrap();
+        let frequency = dir.path().join("frequency");
+        let period = dir.path().join("period");
+        let f = frequency.to_str().unwrap();
+        let p = period.to_str().unwrap();
+        fs::write(&frequency, "0\n").unwrap();
+        fs::write(&period, "5882\n").unwrap();
+        assert!((resonance(f, Some(p)).unwrap() - 170.0102).abs() < 0.01);
+        assert!(resonance(f, None).is_err());
+        fs::write(&frequency, "1732\n").unwrap();
+        fs::write(&period, "0\n").unwrap();
+        assert_eq!(resonance(f, Some(p)).unwrap(), 173.2);
+        fs::write(&frequency, "0\n").unwrap();
+        assert!(resonance(f, Some(p)).is_err());
+        fs::write(&period, "not measured\n").unwrap();
+        assert!(resonance(f, Some(p)).is_err());
+    }
 }
