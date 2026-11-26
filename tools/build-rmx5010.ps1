@@ -11,8 +11,8 @@ $project = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $parent = Split-Path $project -Parent
 if (!$BuildRoot) { $BuildRoot = Join-Path $parent 'skyward-build' }
 if (!$BaseImage) { $BaseImage = Join-Path $parent 'os4\skyward-v0.10-native-rmx5010-16.0.7.201-test.img' }
-if (!$OutputImage) { $OutputImage = Join-Path $parent 'os4\skyward-v0.14-native-rmx5010-16.0.7.201-test.img' }
-if (!$Artifacts) { $Artifacts = Join-Path $BuildRoot 'native-rmx5010-20261120\v0.14' }
+if (!$OutputImage) { $OutputImage = Join-Path $parent 'os4\skyward-v0.15-native-rmx5010-16.0.7.201-test.img' }
+if (!$Artifacts) { $Artifacts = Join-Path $BuildRoot 'native-rmx5010-20261126\v0.15' }
 
 # Pin the tested native base. Its stock init, firmware modules, fonts and
 # system-init are retained; no TWRP filesystem is extracted or overlaid.
