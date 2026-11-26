@@ -1,7 +1,7 @@
 name: Build
 
 # Every push is linted and tested, and the recovery is built for every
-# device in devices/, each image zipped. A tag starting with v publishes
+# device with a published stock source in devices/, each image zipped. A tag starting with v publishes
 # those zips as a release, each shown as the phone it is for. Run by hand,
 # it can build for one device alone.
 on:
@@ -76,13 +76,13 @@ jobs:
         run: cargo build --locked --release -p skyward-pack
       - name: Gather them
         run: |
-          mkdir tools
-          cp target/aarch64-linux-android/release/skyward target/release/skyward-pack tools/
-          cp target/system-init/aarch64-linux-android/release/system-init tools/
+          mkdir -p "$RUNNER_TEMP/skyward-tools"
+          cp target/aarch64-linux-android/release/skyward target/release/skyward-pack "$RUNNER_TEMP/skyward-tools/"
+          cp target/system-init/aarch64-linux-android/release/system-init "$RUNNER_TEMP/skyward-tools/"
       - uses: actions/upload-artifact@v7
         with:
           name: tools
-          path: tools/
+          path: ${{ runner.temp }}/skyward-tools/
           if-no-files-found: error
           retention-days: 1
 
@@ -99,10 +99,26 @@ jobs:
         run: |
           if [ -n "$DEVICE" ]; then
             test -f "devices/$DEVICE.toml"
-            echo "devices=$(jq -nc --arg device "$DEVICE" '[$device]')" >> "$GITHUB_OUTPUT"
-          else
-            echo "devices=$(basename -s .toml devices/*.toml | jq -R . | jq -sc .)" >> "$GITHUB_OUTPUT"
           fi
+          devices=$(python3 - <<'PY'
+          import json, os, pathlib, sys, tomllib
+          selected = os.environ.get("DEVICE", "")
+          devices = []
+          for path in sorted(pathlib.Path("devices").glob("*.toml")):
+              if selected and path.stem != selected:
+                  continue
+              with path.open("rb") as file:
+                  cfg = tomllib.load(file)
+              if "stock" in cfg:
+                  devices.append(path.stem)
+              elif selected:
+                  sys.exit(f"::error::{selected} has no published stock source; build it locally with its verified base image (RMX5010: tools/build-rmx5010.ps1).")
+          if not devices:
+              sys.exit("::error::No devices have a published stock source.")
+          print(json.dumps(devices))
+          PY
+          )
+          echo "devices=$devices" >> "$GITHUB_OUTPUT"
 
   recovery:
     name: Recovery for ${{ matrix.device }}
@@ -169,7 +185,7 @@ jobs:
   release:
     name: Publish the release
     if: github.ref_type == 'tag'
-    needs: [tag, check, recovery]
+    needs: [tag, check, recovery, devices]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -194,10 +210,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          DEVICES: ${{ needs.devices.outputs.devices }}
         run: |
           zips=()
-          for config in devices/*.toml; do
-            device=$(basename "$config" .toml)
+          mapfile -t devices < <(jq -r '.[]' <<<"$DEVICES")
+          for device in "${devices[@]}"; do
+            config="devices/$device.toml"
             model=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["device"]["model"])' "$config")
             zip=$(ls images/skyward-"$GITHUB_REF_NAME"-"$device"-*.zip)
             zips+=("$zip#$model ($device)")
