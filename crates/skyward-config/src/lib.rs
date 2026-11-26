@@ -54,6 +54,9 @@ pub struct DeviceConfig {
     pub modules: Modules,
     #[serde(default)]
     pub touch: Touch,
+    /// What is written as soon as the recovery service starts.
+    #[serde(default)]
+    pub boot: Boot,
     #[serde(default)]
     pub partitions: Partitions,
     /// Where the firmware the phone's drivers ask for is, on phones whose
@@ -380,6 +383,18 @@ pub struct Touch {
     /// What is written once the touchscreen's input device has appeared,
     /// each value to its file: the driver makes that device as the last
     /// step of starting the controller.
+    #[serde(default)]
+    pub writes: Vec<Write>,
+}
+
+/// What is written as soon as the recovery service starts, in every mode it
+/// starts in and before anything that may fail: a phone maker's watchdog
+/// that resets a phone whose boot does not complete in time is told so
+/// here, so that neither a partition that cannot be mounted nor fastboot,
+/// which mounts none, leaves it armed. Each is written again once the
+/// configured modules are loaded, for a file a module makes.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct Boot {
     #[serde(default)]
     pub writes: Vec<Write>,
 }
@@ -762,6 +777,9 @@ impl DeviceConfig {
                 "[stock] recovery: {} is not a SHA-256 in lowercase hex",
                 stock.recovery
             );
+        }
+        for w in &cfg.boot.writes {
+            ensure!(android_file(&w.path), "[boot] writes: {} is not an absolute path", w.path);
         }
         if let Some(wlan) = &cfg.wlan {
             ensure!((1..=180).contains(&wlan.interface_timeout_secs), "[wlan] interface_timeout_secs must be between 1 and 180");
@@ -1262,6 +1280,24 @@ mod tests {
         assert_eq!(cfg.wlan.unwrap().interface, "wlan0");
         assert!(cfg.logd.unwrap().program.is_some());
         assert!(!cfg.self_update.enabled, "no RMX5010 release repository has been published");
+    }
+
+    #[test]
+    fn rmx5010_disarms_the_phoenix_watchdog_at_start_and_not_through_super() {
+        let cfg = DeviceConfig::parse(include_str!("../../../devices/rmx5010.toml")).unwrap();
+        assert_eq!(cfg.boot.writes, [Write { path: "/proc/phoenix".into(), value: "SET_BOOTSTAGE@ANDROID_BOOT_COMPLETED".into() }]);
+        assert!(
+            cfg.services.iter().all(|s| !s.args.iter().any(|a| a.contains("/proc/phoenix"))),
+            "a program from the vendor partition runs only once super is mounted"
+        );
+    }
+
+    #[test]
+    fn boot_writes_default_to_none_and_need_absolute_paths() {
+        let base = "[device]\ncodename = \"x\"\n";
+        assert!(DeviceConfig::parse(base).unwrap().boot.writes.is_empty());
+        assert!(DeviceConfig::parse(&format!("{base}[boot]\nwrites = [{{ path = \"proc/phoenix\", value = \"x\" }}]\n")).is_err());
+        assert!(DeviceConfig::parse(&format!("{base}[boot]\nwrites = [{{ path = \"/proc/../x\", value = \"x\" }}]\n")).is_err());
     }
 
     #[test]

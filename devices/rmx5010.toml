@@ -7,6 +7,15 @@ ab = true
 soc = { hans = "骁龙®8至尊版移动平台", hant = "Snapdragon® 8 Elite 行動平台", en = "Snapdragon® 8 Elite Mobile Platform" }
 os_version_prop = "ro.build.version.incremental"
 
+# The phoenix watchdog the bootloader arms (phx_hlos_wd_pet_time=240 on
+# the kernel command line) resets a phone whose boot does not complete in
+# four minutes. The stock ramdisk's own phoenix daemon waits for a running
+# system to say so, and a recovery runs none. Told directly as the recovery
+# starts, in every mode, and not by a shell from the vendor partition,
+# which fastboot and a super that cannot be mounted leave unmounted.
+[boot]
+writes = [{ path = "/proc/phoenix", value = "SET_BOOTSTAGE@ANDROID_BOOT_COMPLETED" }]
+
 [display]
 width = 1264
 height = 2780
@@ -638,18 +647,6 @@ load = [
 # The firmware of the WLAN chip and the apps the secure world loads for the
 # secure element are on the modem partition, which the recovery mounts at
 # /vendor/firmware_mnt.
-# The phoenix watchdog the bootloader arms for a recovery that may hang,
-# which resets the phone unless the system tells it its boot completed: the
-# stock ramdisk's own phoenix daemon waits for a running system that tells
-# it that, and a recovery mounts none of it. Told once, directly, the
-# watchdog leaves the phone running for as long as its user wants.
-[[service]]
-path = "/vendor/bin/sh"
-args = ["-c", "echo SET_BOOTSTAGE@ANDROID_BOOT_COMPLETED > /proc/phoenix"]
-oneshot = true
-user = "root"
-groups = ["root"]
-
 # The NFC HAL of the SN100x chip, whose stack the secure element is
 # reached through: without it the eSE service registers nothing, and the
 # weaver and the keys that ask it wait forever.

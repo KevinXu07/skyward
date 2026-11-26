@@ -573,6 +573,8 @@ fn bring_up(cfg: &DeviceConfig, slot: skyward_vab::Slot, found: Result<keys::Fou
     for path in load_modules(cfg, &cfg.modules.load)? {
         skyward_sys::kmsg(&format!("loaded {}", path.display()))?;
     }
+    // A file a module just loaded makes is there only now.
+    boot_writes(cfg);
     if !cfg.owners.is_empty() {
         let handed = hand_over(&cfg.owners)?;
         skyward_sys::kmsg(&format!("{handed} of the phone's own files handed to the accounts its init gives them"))?;
@@ -806,6 +808,25 @@ fn adopt_installed_version(props: &std::collections::HashMap<String, String>) ->
     Ok(())
 }
 
+/// Write each of `[boot] writes` to its file, which has to be there already:
+/// these are files a kernel driver makes, and nothing is made in their
+/// place. Each failure goes to the kernel log and the rest are still
+/// written; the recovery goes on either way.
+fn boot_writes(cfg: &DeviceConfig) {
+    use std::io::Write as _;
+    for w in &cfg.boot.writes {
+        let done = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&w.path)
+            .and_then(|mut file| file.write_all(w.value.as_bytes()));
+        let line = match done {
+            Ok(()) => format!("wrote {} to {}", w.value, w.path),
+            Err(e) => format!("could not write {} to {}: {e}", w.value, w.path),
+        };
+        let _ = skyward_sys::kmsg(&line);
+    }
+}
+
 /// The recovery service. Its own folder is made and its log kept there from
 /// the start, and adb comes up first so a failure later on can be
 /// inspected, file transfer joining it
@@ -823,6 +844,10 @@ fn recovery() -> Result<()> {
         std::fs::set_permissions(skyward_sys::RUN, std::fs::Permissions::from_mode(0o755))
             .with_context(|| format!("open {} to the recovery's other users", skyward_sys::RUN))?;
         skyward_sys::keep_log(Path::new(skyward_sys::LOG))?;
+        // Read first, for what it has written at once: a watchdog left
+        // armed resets the phone minutes later whatever fails next.
+        let cfg = DeviceConfig::load(Path::new("/").join(ramdisk::CONFIG))?;
+        boot_writes(&cfg);
         // A recovery that ended with a function of its own in the port took
         // the port with it; going through "none" takes that function off.
         if skyward_sys::prop("sys.usb.state").is_some_and(|s| s != "adb") {
@@ -835,7 +860,6 @@ fn recovery() -> Result<()> {
         if !request.work.lasts() {
             bcb::clear(&misc)?;
         }
-        let cfg = DeviceConfig::load(Path::new("/").join(ramdisk::CONFIG))?;
         skyward_sys::kmsg(&format!(
             "{} {} recovery up, misc command {:?} args {:?}, asking for {:?}",
             cfg.device.codename,
