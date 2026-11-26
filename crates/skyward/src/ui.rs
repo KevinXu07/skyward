@@ -42,6 +42,7 @@ use skyward_ui::app::{
 };
 use skyward_ui::settings::Keeper;
 use skyward_ui::surface::kms::KmsSurface;
+use skyward_ui::lang::Text;
 use skyward_ui::{Canvas, Fonts, Lang, Surface};
 use skyward_vab::{Merge, Standing};
 use std::collections::{BTreeSet, VecDeque};
@@ -362,6 +363,20 @@ fn in_place(place: Place, path: &str) -> PathBuf {
 /// what update_engine wrote while it last installed an update and what the
 /// last install script wrote, and the kernel's. Each file is owned as a
 /// copy into the folder would be. Gives the folder.
+/// What the decrypt page says when a step of opening the data partition
+/// has not answered in its time, followed by the step; and when it is
+/// asked again while that step still waits.
+const DECRYPT_STUCK: Text = [
+    "解密没有响应，请到「导出日志」保存内核日志，然后重启 recovery 再试。卡在：",
+    "解密沒有回應，請到「匯出記錄」儲存核心記錄，然後重新啟動 recovery 再試。卡在：",
+    "Decryption is not answering. Save the kernel log from Export logs, then restart the recovery and try again. Stuck at: ",
+];
+const DECRYPT_STILL_STUCK: Text = [
+    "上一次解密仍未返回，请重启 recovery 后再试",
+    "上一次解密仍未返回，請重新啟動 recovery 後再試",
+    "The last decryption has not returned. Restart the recovery and try again",
+];
+
 fn export_logs(recovery: bool, kernel: bool, into: &Path, zone: usize) -> Result<PathBuf> {
     let there = into.ancestors().find(|p| p.exists()).context("the root is always there")?;
     let ownership = ownership(there)?;
@@ -1189,6 +1204,10 @@ struct Pages<'a> {
     /// Opening the data partition, or a user's own files in it, under way,
     /// and the users whose own files are still closed once it is open.
     decryptor: Option<Decryptor>,
+    /// The step the decryptor was found stuck on, once the page was told:
+    /// its thread waits on a call that may never answer, and no other is
+    /// started beside it.
+    decrypt_stuck: Option<String>,
     closed: Vec<Closed>,
     /// Work on whole partitions under way.
     part_worker: Option<partwork::Worker>,
@@ -1418,6 +1437,7 @@ impl<'a> Pages<'a> {
             erase_leaves: false,
             rescue_erasing: false,
             decryptor: None,
+            decrypt_stuck: None,
             closed: Vec::new(),
             part_worker: None,
             worker: None,
@@ -2338,8 +2358,30 @@ impl Pages<'_> {
 
     /// How opening the data partition, or a user's own files in it, ended.
     fn decrypt_told(&mut self, now: u64) -> Result<()> {
+        if self.decrypt_stuck.is_none()
+            && let Some(step) = self.decryptor.as_ref().and_then(Decryptor::overdue)
+        {
+            let waited = step.since.elapsed().as_secs();
+            skyward_sys::kmsg(&format!("decrypt: {} has not answered in {waited} seconds; the page says so, and the call is left waiting", step.what))?;
+            let why = format!("{}{} ({waited} s)", self.app.state.lang.pick(DECRYPT_STUCK), step.what);
+            if self.pending.take().is_some() {
+                let failed = skyward_install::Outcome::Failed(skyward_install::Failure::Unreadable(why.clone()));
+                self.app.install(skyward_install::Event::Finished(failed), now);
+                self.done_with_request()?;
+            }
+            match self.app.state.data {
+                Data::Locked { checking: true, .. } => self.app.unlock_failed(why, now),
+                _ => self.app.data_failed(why),
+            }
+            self.decrypt_stuck = Some(step.what);
+            return Ok(());
+        }
         let Some(ended) = self.decryptor.as_ref().and_then(Decryptor::ended) else { return Ok(()) };
         self.decryptor = None;
+        // What was stuck answered after all, and is taken as it ended.
+        if let Some(what) = self.decrypt_stuck.take() {
+            skyward_sys::kmsg(&format!("decrypt: {what} answered after all"))?;
+        }
         match ended {
             decrypt::Ended::Opened(Ok(opening)) => {
                 if let Some(mounted) = &opening.mounted {
@@ -2565,6 +2607,11 @@ impl Pages<'_> {
             Effect::InstallSystem { size } => self.installer.as_ref().context("no installer holds a system")?.install_system(size),
             // The decrypt page shows meanwhile that the work is
             // under way, and takes nothing more until it is done.
+            Effect::OpenData if self.decrypt_stuck.is_some() => self.app.data_failed(self.app.state.lang.pick(DECRYPT_STILL_STUCK).to_string()),
+            Effect::Unlock { .. } if self.decrypt_stuck.is_some() => {
+                let why = self.app.state.lang.pick(DECRYPT_STILL_STUCK).to_string();
+                self.app.unlock_failed(why, now);
+            }
             Effect::OpenData => {
                 ensure!(self.decryptor.is_none(), "the data partition is being opened already");
                 self.decryptor = Some(Decryptor::start(decrypt::Job::Open)?);

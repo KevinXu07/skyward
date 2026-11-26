@@ -8,6 +8,7 @@ use crate::encryption::{key_dir, target, Encryption};
 use crate::gatekeeper::Gatekeeper;
 use crate::keymint::KeyMint;
 use crate::keystore::{StoredKey, Unwrap};
+use crate::progress::{step, CALL, CHECK};
 use crate::token::Token;
 use crate::user::Bound;
 use crate::weaver::Weaver;
@@ -75,10 +76,14 @@ fn open(service: &KeyMint) -> Result<Opened> {
         let holds = skyward_block::probe::filesystem(&mapped)?;
         let entry = entries.iter().find(|e| holds.as_ref() == Some(&e.filesystem)).unwrap_or(&entries[0]);
         let checked = match entry.extras.iter().any(|e| e == "check") {
-            true => Some(skyward_block::fsck::check(&mapped, &entry.filesystem)?),
+            true => {
+                step(format!("check the {} on {} before mounting it", entry.filesystem, mapped.display()), CHECK);
+                Some(skyward_block::fsck::check(&mapped, &entry.filesystem)?)
+            }
             false => None,
         };
         std::fs::create_dir_all(MOUNT).with_context(|| format!("make {MOUNT}"))?;
+        step(format!("mount {MOUNT}"), CALL);
         mount::mount(&mapped, Path::new(MOUNT), &entry.filesystem, &entry.options)?;
         Ok((checked, entry.filesystem.clone()))
     })();
@@ -99,6 +104,7 @@ fn map(service: &KeyMint) -> Result<(Vec<Entry>, PathBuf)> {
     let entry = entries.first().with_context(|| format!("the phone's own table says nothing about {MOUNT}"))?;
     let encryption = Encryption::of(entry)?;
     let device = skyward_block::fstab::device(entry)?;
+    step("keymint: the key of the data partition's metadata", CALL);
     let key = storage_key(service, entry, &encryption)?;
     let sectors = skyward_block::size_bytes(&device)? / 512;
     let mapped = dm::create(MAPPED, &[target(&device, sectors, &key, &encryption)], false)?;
@@ -248,6 +254,7 @@ const USER_KEYS: &str = "/data/misc/vold/user_keys";
 fn open_shared(service: &KeyMint) -> Result<[u8; crate::fscrypt::NAME_BYTES]> {
     let mode = std::fs::read_to_string(FILE_MODE).with_context(|| format!("read {FILE_MODE}"))?;
     let wrapped = crate::fscrypt::hardware_wrapped(mode.trim());
+    step("keymint: the key of the files that belong to no one user", CALL);
     let raw = hardware_key(service, Path::new(SHARED_KEY), wrapped)?;
     let name = crate::fscrypt::add_key(Path::new(MOUNT), &raw, wrapped)?;
     let recorded = crate::fscrypt::recorded_name(Path::new(SHARED_NAME))?;
@@ -278,6 +285,7 @@ fn open_users(service: &KeyMint) -> Result<Vec<u32>> {
     let users = users()?;
     for user in &users {
         let dir = Path::new(USER_KEYS).join("de").join(user.to_string());
+        step(format!("keymint: the key of user {user}'s files readable before they sign in"), CALL);
         let raw = hardware_key(service, &dir, wrapped)?;
         crate::fscrypt::add_key(Path::new(MOUNT), &raw, wrapped)?;
     }
@@ -411,6 +419,7 @@ fn made_up_credential(service: &KeyMint, user: u32, id: &str, owner: Option<&Tok
     }
     let (nonce, body) = stored.split_at(NONCE_BYTES);
     let held = crate::keystore2::key_blob(Path::new(crate::keystore2::DATABASE), &alias)?;
+    step(format!("keymint: the credential the phone made up for user {user}"), CALL);
     let credential = service.gcm_decrypt(&held, &[], nonce, body, owner).with_context(|| {
         format!("open the credential the phone made up for user {user}, which is kept behind the owner's own")
     })?;
@@ -439,6 +448,7 @@ fn open_user_files(service: &KeyMint, user: u32, credential: Option<&[u8]>, owne
                     .with_context(|| format!("user {user} has set a screen lock, and their files do not open without it"))?
                     .to_vec(),
             };
+            step(format!("stretch user {user}'s credential"), CALL);
             lock.stretched(&typed).context("stretch the credential")?
         }
         None => crate::user::stretched_without_credential(),
@@ -448,6 +458,7 @@ fn open_user_files(service: &KeyMint, user: u32, credential: Option<&[u8]>, owne
         // the secret is bound to only for the right one. The key holding
         // the secret is then guarded by nothing else.
         (Bound::Weaver(slot), _) => {
+            step(format!("weaver: user {user}'s slot {slot}, through the secure element"), CALL);
             let binder = Binder::open()?;
             let weaver = Weaver::open(&binder)?;
             let key = crate::user::weaver_key(&stretched, weaver.config()?.key_bytes)?;
@@ -458,6 +469,7 @@ fn open_user_files(service: &KeyMint, user: u32, credential: Option<&[u8]>, owne
         // so the secure world has to be shown the credential itself before
         // it will use that key.
         (Bound::Secdiscardable(secdiscardable), Some(lock)) => {
+            step(format!("gatekeeper: check user {user}'s credential"), CALL);
             let (binder, hardware) = (Binder::open()?, Binder::hardware()?);
             let note = Gatekeeper::open(&binder, &hardware)?.verify(
                 TYPED_SLOT + user,
@@ -474,6 +486,7 @@ fn open_user_files(service: &KeyMint, user: u32, credential: Option<&[u8]>, owne
         anyhow::bail!("the user's blob is too short to hold anything");
     }
     let (nonce, body) = content.split_at(NONCE_BYTES);
+    step(format!("keymint: open user {user}'s secret"), CALL);
     let inner = service
         .gcm_decrypt(&held, &[], nonce, body, note.as_ref())
         .context("open what the secure world holds the user's blob closed with")?;
@@ -485,6 +498,7 @@ fn open_user_files(service: &KeyMint, user: u32, credential: Option<&[u8]>, owne
     let dir = Path::new(USER_KEYS).join("ce").join(user.to_string()).join("current");
     let stored = StoredKey::load(&dir).with_context(|| format!("read the key in {}", dir.display()))?;
     let raw = stored.unwrap(Unwrap::<KeyMint>::Secret(&file_secret)).with_context(|| format!("unwrap the key in {}", dir.display()))?;
+    step(format!("keymint: the key of user {user}'s own files"), CALL);
     let raw = match wrapped {
         true => service.ephemeral_storage_key(&raw).with_context(|| format!("make the key in {} usable now", dir.display()))?,
         false => raw,
@@ -516,6 +530,7 @@ fn secret_note(user: u32, synthetic_password: &[u8]) -> Result<Note> {
         return Ok(Note::default());
     }
     let enrolled = std::fs::read(&handle).with_context(|| format!("read {}", handle.display()))?;
+    step(format!("gatekeeper: check the secret behind user {user}'s credential"), CALL);
     let (binder, hardware) = (Binder::open()?, Binder::hardware()?);
     let password = crate::user::secret_gatekeeper_password(synthetic_password);
     let asked = Gatekeeper::open(&binder, &hardware)

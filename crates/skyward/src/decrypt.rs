@@ -6,6 +6,7 @@ use anyhow::Result;
 use skyward_binder::driver::Binder;
 use skyward_crypto::data::{self, Closed, Opening};
 use skyward_crypto::keymint::KeyMint;
+use skyward_crypto::progress;
 use skyward_sys::worker::Worker;
 use std::os::fd::RawFd;
 
@@ -32,6 +33,11 @@ pub struct Decryptor {
 
 impl Decryptor {
     pub fn start(job: Job) -> Result<Decryptor> {
+        // Each step goes to the kernel log, which the logs page exports and
+        // which shows where a call that never answered was made.
+        progress::tell_to(|line| {
+            let _ = skyward_sys::kmsg(line);
+        });
         let worker = Worker::start("decrypt", move |tell| {
             tell.tell(match job {
                 Job::Open => Ended::Opened(with_key_service(data::open_without_credential)),
@@ -52,6 +58,13 @@ impl Decryptor {
     pub fn ended(&self) -> Option<Ended> {
         self.worker.events().pop()
     }
+
+    /// The step the job has been on for longer than it may: a call into
+    /// the secure world that has not answered, which nothing here can take
+    /// back. The job may still end after it.
+    pub fn overdue(&self) -> Option<progress::Step> {
+        progress::overdue()
+    }
 }
 
 /// Do `work` with the phone's key service, reached afresh for it, and say
@@ -62,5 +75,6 @@ pub fn with_key_service<T>(work: impl FnOnce(&KeyMint) -> Result<T>) -> Result<T
         let service = KeyMint::open(&binder)?;
         work(&service)
     })();
+    progress::done();
     done.map_err(|e| format!("{e:#}"))
 }
