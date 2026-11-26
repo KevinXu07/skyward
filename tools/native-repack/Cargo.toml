@@ -1,0 +1,15 @@
+[package]
+name = "skyward-native-repack"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+abootimg-oxide = "=0.5.2"
+anyhow = "=1.0.104"
+cpio = "=0.4.1"
+lz4_flex = "=0.14.0"
+serde_json = "=1.0.154"
+sha2 = "=0.10.9"
